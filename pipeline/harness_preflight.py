@@ -10,22 +10,25 @@ import argparse
 import json
 import os
 import plistlib
-import select
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import team
+import team_store
 from native_app_readiness import (
     DEFAULT_AGY_SETTINGS,
     TEAM_TOOLS,
     NativeResult as Result,
-    _command_is_repo_pipeline,
     check_agy_permission,
     check_native_discovery,
     load_agy_plugin_config,
+    portable_team_args,
 )
 
 
@@ -113,12 +116,17 @@ def _load_member_config(root: Path, member: str) -> dict:
 
 
 def _validate_member_config(root: Path, member: str, config: dict) -> None:
-    expected_args = ["team", "serve", "--member", member]
+    if member == "agy":
+        command, expected_args = "./bin/pipeline", ["team", "serve", "--member", member]
+    else:
+        command, expected_args = "git", portable_team_args(member)
+        launcher = root / "pipeline/git-pipeline-team"
+        if launcher.is_symlink() or not launcher.is_file() or not os.access(launcher, os.X_OK):
+            raise ValueError("repository team launcher is missing or not executable")
     if config.get("args") != expected_args:
         raise ValueError(f"{member} label must be configured by args {expected_args!r}, got {config.get('args')!r}")
-    command = config.get("command")
-    if not _command_is_repo_pipeline(root, command) or not (root / "bin/pipeline").is_file():
-        raise ValueError("command must resolve to this repository's bin/pipeline")
+    if config.get("command") != command or not (root / "bin/pipeline").is_file():
+        raise ValueError("command must use the repository team launcher")
     if extras := set(config) - {"command", "args", "type", "cwd", "env"}:
         raise ValueError(f"unsupported config keys: {sorted(extras)}")
     if config.get("type", "stdio") != "stdio":
@@ -149,10 +157,10 @@ def _validate_member_config(root: Path, member: str, config: dict) -> None:
             raise ValueError("Claude may not broadly approve all project MCP servers")
 
 
-def check_team_configs(root: Path) -> list[Result]:
+def check_team_configs(root: Path, members=team.MEMBERS) -> list[Result]:
     root = root.resolve()
     results = []
-    for member in team.MEMBERS:
+    for member in members:
         try:
             _validate_member_config(root, member, _load_member_config(root, member))
         except (OSError, ValueError, json.JSONDecodeError, tomllib.TOMLDecodeError) as exc:
@@ -184,22 +192,58 @@ def _handshake_requests() -> tuple[dict, ...]:
 def _send_protocol_line(process: subprocess.Popen, payload: dict) -> None:
     if process.stdin is None:
         raise OSError("adapter stdin is unavailable")
-    process.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    process.stdin.write((json.dumps(payload, separators=(",", ":")) + "\n").encode())
     process.stdin.flush()
 
 
-def _read_protocol_line(
-    process: subprocess.Popen, argv: list[str], timeout: float,
-) -> str:
-    if process.stdout is None:
-        raise OSError("adapter stdout is unavailable")
-    readable, _, _ = select.select([process.stdout], [], [], timeout)
-    if not readable:
-        raise subprocess.TimeoutExpired(argv, timeout)
-    line = process.stdout.readline()
-    if not line:
-        raise OSError("adapter closed stdout before completing the handshake")
-    return line
+@contextmanager
+def _disposable_adapter(argv, *, cwd, env, stderr):
+    """Confine timeout cleanup to the process group or job owned by this probe."""
+    job = None
+    command = argv
+    with ExitStack() as resources:
+        if os.name == "nt":
+            import ctypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.CreateJobObjectW.restype = ctypes.c_void_p
+            job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
+            if not job.value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            resources.callback(kernel.CloseHandle, job)
+            # The base interpreter (not the venv redirector) waits for membership
+            # in our private job before it starts the adapter or any descendants.
+            bootstrap = (
+                "import os, subprocess, sys\n"
+                "if os.read(0, 1) == b'1': sys.exit(subprocess.call(sys.argv[1:]))"
+            )
+            command = [sys._base_executable, "-I", "-S", "-c", bootstrap, *argv]
+        process = subprocess.Popen(
+            command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=stderr, bufsize=0, start_new_session=os.name != "nt",
+        )
+        resources.callback(process.stdout.close)
+        resources.callback(process.stdin.close)
+        try:
+            if job:
+                if not kernel.AssignProcessToJobObject(job, ctypes.c_void_p(int(process._handle))):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                process.stdin.write(b"1")
+            yield process
+        finally:
+            if job:
+                # Also reaches children whose immediate parent already exited.
+                if not kernel.TerminateJobObject(job, 1):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if process.returncode is None:
+                    process.kill()  # Also covers a failure to assign the waiting launcher.
+            elif process.returncode is None:
+                # The group leader's PID has not been reaped or recycled.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait(timeout=2)
 
 
 def _run_handshake(
@@ -207,47 +251,71 @@ def _run_handshake(
 ) -> subprocess.CompletedProcess:
     """Exchange MCP frames in lifecycle order with a disposable adapter."""
 
-    process = subprocess.Popen(
-        argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, bufsize=1,
-    )
-    stdout = []
-    try:
+    deadline = time.monotonic() + timeout
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return seconds
+
+    def read_lines(pipe):
+        # A wrapper may exit while a descendant still has this pipe open. A
+        # nonblocking FileIO lets us close our end without waiting for EOF.
+        os.set_blocking(pipe.fileno(), False)
+        pending = bytearray()
+        while True:
+            seconds = remaining()
+            chunk = pipe.read(64 * 1024)
+            if chunk is None:
+                time.sleep(min(0.01, seconds))
+                continue
+            if not chunk:
+                if pending:
+                    yield pending.decode()
+                return
+            parts = chunk.split(b"\n")
+            for part in parts[:-1]:
+                pending.extend(part)
+                yield pending.decode() + "\n"
+                pending.clear()
+            pending.extend(parts[-1])
+
+    with tempfile.TemporaryFile() as errors, _disposable_adapter(
+        argv, cwd=cwd, env=env, stderr=errors,
+    ) as process:
+        lines = read_lines(process.stdout)
+        stdout = []
+
+        def receive():
+            line = next(lines, None)
+            if line is None:
+                raise OSError("adapter closed stdout before completing the handshake")
+            stdout.append(line)
+
         initialize, initialized, listed, status = _handshake_requests()
         _send_protocol_line(process, initialize)
-        stdout.append(_read_protocol_line(process, argv, timeout))
+        receive()
         try:
             first = json.loads(stdout[0])
         except json.JSONDecodeError:
             first = None
-        if not (
+        if (
             isinstance(first, dict)
             and first.get("id") == 1
             and isinstance(first.get("result"), dict)
         ):
-            process.stdin.close()
-            returncode = process.wait(timeout=timeout)
-            stderr = process.stderr.read() if process.stderr is not None else ""
-            return subprocess.CompletedProcess(
-                argv, returncode, "".join(stdout), stderr
-            )
-        _send_protocol_line(process, initialized)
-        _send_protocol_line(process, listed)
-        stdout.append(_read_protocol_line(process, argv, timeout))
-        _send_protocol_line(process, status)
-        stdout.append(_read_protocol_line(process, argv, timeout))
+            _send_protocol_line(process, initialized)
+            _send_protocol_line(process, listed)
+            receive()
+            _send_protocol_line(process, status)
+            receive()
         process.stdin.close()
-        returncode = process.wait(timeout=timeout)
-        stderr = process.stderr.read() if process.stderr is not None else ""
+        stdout.extend(lines)
+        returncode = process.wait(timeout=remaining())
+        errors.seek(0)
+        stderr = errors.read(os.fstat(errors.fileno()).st_size).decode("utf-8", "replace")
         return subprocess.CompletedProcess(argv, returncode, "".join(stdout), stderr)
-    except BaseException:
-        process.kill()
-        process.wait()
-        raise
-    finally:
-        for stream in (process.stdout, process.stderr):
-            if stream is not None:
-                stream.close()
 
 
 def _handshake_valid(stdout: str, member: str) -> tuple[bool, str]:
@@ -313,32 +381,51 @@ def _handshake_valid(stdout: str, member: str) -> tuple[bool, str]:
     )
 
 
-def check_team_handshakes(root: Path) -> list[Result]:
+def _clean_windows_preflight_store(path: Path) -> None:
+    import team_windows
+
+    if path.parent.exists():
+        team_windows.validate_private(path.parent)
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            Path(str(path) + suffix).unlink(missing_ok=True)
+        path.parent.rmdir()
+
+
+def check_team_handshakes(root: Path, members=team.MEMBERS) -> list[Result]:
     root = root.resolve()
     results = []
     environment = {
         key: value for key, value in os.environ.items()
         if key not in {"GIT_INDEX_FILE", "PIPELINE_TEAM_DISCOVERY_ONLY"}
     }
-    with tempfile.TemporaryDirectory(prefix="pipeline-team-preflight-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="pipeline-team-preflight-") as scratch, ExitStack() as cleanup:
         test_repo = Path(scratch) / "repo"
         test_repo.mkdir()
         try:
+            git = "/usr/bin/git"
+            if os.name == "nt":
+                import team_windows
+                git = team_windows.repository_git()
             subprocess.run(
-                ["/usr/bin/git", "init", "-q", "-b", "main"], cwd=test_repo,
+                [git, "init", "-q", "-b", "main"], cwd=test_repo,
                 env={key: value for key, value in environment.items() if not key.startswith("GIT_")},
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE, text=True, timeout=10, check=True,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return [Result(member, False, f"temporary Git preflight unavailable: {exc}") for member in team.MEMBERS]
-        for member in team.MEMBERS:
+            if os.name == "nt":
+                store = team_store.mailbox_path((test_repo / ".git").resolve())
+                if os.path.lexists(store.parent):
+                    raise ValueError("temporary repository mailbox already exists")
+                cleanup.callback(_clean_windows_preflight_store, store)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return [Result(member, False, f"temporary Git preflight unavailable: {exc}") for member in members]
+        for member in members:
             try:
                 config = _load_member_config(root, member)
                 _validate_member_config(root, member, config)
                 completed = _run_handshake(
-                    [str(root / "bin/pipeline"), *config["args"], "--repo-root", str(test_repo)],
-                    cwd=test_repo, env=environment,
+                    [config["command"], *config["args"], "--repo-root", str(test_repo)],
+                    cwd=root, env=environment,
                 )
             except (OSError, ValueError, json.JSONDecodeError, tomllib.TOMLDecodeError, subprocess.SubprocessError) as exc:
                 results.append(Result(member, False, f"handshake failed: {exc}"))
@@ -355,6 +442,8 @@ def check_team_handshakes(root: Path) -> list[Result]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="bin/pipeline preflight")
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    parser.add_argument("--member", choices=team.MEMBERS, action="append",
+                        help="check the project binding and transport for this member (repeatable)")
     parser.add_argument("--applications", type=Path, default=Path("/Applications"))
     parser.add_argument("--agy-settings", type=Path, default=DEFAULT_AGY_SETTINGS)
     parser.add_argument(
@@ -365,7 +454,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     desktop = desktop_checks_default() if args.desktop is None else args.desktop
     root = args.repo_root.resolve()
-    results = check_team_configs(root) + check_team_handshakes(root)
+    selected = {} if args.member is None else {"members": tuple(dict.fromkeys(args.member))}
+    results = check_team_configs(root, **selected) + check_team_handshakes(root, **selected)
     if desktop:
         results = (
             check_apps(args.applications) + results + check_native_discovery(root)

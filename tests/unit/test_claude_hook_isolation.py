@@ -22,8 +22,8 @@ def test_claude_project_adapter_fixes_member_identity(repo_root: Path) -> None:
     assert set(payload["mcpServers"]) == {"pipeline-team"}
     assert payload["mcpServers"]["pipeline-team"] == {
         "type": "stdio",
-        "command": "${CLAUDE_PROJECT_DIR:-.}/bin/pipeline",
-        "args": ["team", "serve", "--member", "claude"],
+        "command": "git",
+        "args": ["--exec-path=./pipeline", "pipeline-team", "--member", "claude"],
     }
 
 

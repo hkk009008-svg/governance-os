@@ -10,9 +10,13 @@ set -eu
 unset GIT_INDEX_FILE
 
 tool_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+case "$(/usr/bin/uname -s)" in
+    MINGW*|MSYS*) pipeline_git=/cmd/git.exe ;;
+    *) pipeline_git=/usr/bin/git ;;
+esac
 common_dir=$(
     /usr/bin/env -i PATH=/usr/bin:/bin LANG=C LC_ALL=C \
-        /usr/bin/git --no-replace-objects -C "$tool_root" \
+        "$pipeline_git" --no-replace-objects -C "$tool_root" \
         rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true
 )
 if [ -n "$common_dir" ]; then
@@ -22,6 +26,16 @@ else
 fi
 
 pipeline_python="$primary_root/.venv/bin/python"
+case "$pipeline_git" in
+    /cmd/git.exe)
+        pipeline_python="$primary_root/.venv/Scripts/python.exe"
+        if [ ! -x "$pipeline_python" ]; then
+            pipeline_python=$(command -v python.exe || true)
+        fi
+        # Stdio MCP uses UTF-8 independently of the Windows console code page.
+        export PYTHONUTF8=1
+        ;;
+esac
 if [ ! -x "$pipeline_python" ]; then
     # Keep help usable in a fresh clone; dependency failures are environment
     # failures, not evidence that the candidate behavior is incorrect.

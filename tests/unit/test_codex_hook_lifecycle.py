@@ -20,8 +20,8 @@ def test_codex_has_one_fixed_project_team_adapter(repo_root: Path) -> None:
     servers = config["mcp_servers"]
     assert set(servers) == {"pipeline-team"}
     assert servers["pipeline-team"] == {
-        "command": "./bin/pipeline",
-        "args": ["team", "serve", "--member", "codex"],
+        "command": "git",
+        "args": ["--exec-path=./pipeline", "pipeline-team", "--member", "codex"],
     }
 
 

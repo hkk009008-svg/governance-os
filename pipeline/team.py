@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sqlite3
 import subprocess
@@ -29,8 +30,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="bin/pipeline team")
     subparsers = parser.add_subparsers(dest="command", required=True)
     serve = subparsers.add_parser("serve", help="run one app's stdio MCP adapter")
-    serve.add_argument("--member", required=True, choices=MEMBERS)
-    serve.add_argument("--repo-root", type=Path, default=Path.cwd())
+    call = subparsers.add_parser("call", help="call one team tool from the current app's shell")
+    call.add_argument("tool", choices=("team_status", "team_wait", "team_send"))
+    call.add_argument("--stdin", action="store_true", help="read tool arguments as a UTF-8 JSON object")
+    for command in (serve, call):
+        command.add_argument("--member", required=True, choices=MEMBERS)
+        command.add_argument("--repo-root", type=Path, default=Path.cwd())
     args = parser.parse_args(argv)
     try:
         member = (
@@ -38,10 +43,19 @@ def main(argv: list[str] | None = None) -> int:
             if os.environ.get("PIPELINE_TEAM_DISCOVERY_ONLY") == "1"
             else Team(args.repo_root, args.member)
         )
-    except (TeamError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        server = McpServer(member)
+        if args.command == "call":
+            arguments = json.load(sys.stdin.buffer) if args.stdin else {}
+            result = server.call_tool(args.tool, arguments)
+            if result["isError"]:
+                print(result["content"][0]["text"], file=sys.stderr)
+                return 2
+            print(json.dumps(result["structuredContent"]))
+            return 0
+    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(f"bin/pipeline team: {exc}", file=sys.stderr)
         return 2
-    return McpServer(member).serve()
+    return server.serve()
 
 
 class _DiscoveryTeam:

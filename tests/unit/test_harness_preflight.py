@@ -15,11 +15,15 @@ def _project_configs(
 ) -> None:
     (root / "bin").mkdir(parents=True)
     (root / "bin/pipeline").write_text("#!/bin/sh\n", encoding="utf-8")
+    (root / "pipeline").mkdir()
+    launcher = root / "pipeline/git-pipeline-team"
+    launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+    launcher.chmod(0o755)
     codex = root / ".codex/config.toml"
     codex.parent.mkdir()
     codex.write_text(
-        '[mcp_servers.pipeline-team]\ncommand = "./bin/pipeline"\n'
-        'args = ["team", "serve", "--member", "codex"]\n'
+        '[mcp_servers.pipeline-team]\ncommand = "git"\n'
+        'args = ["--exec-path=./pipeline", "pipeline-team", "--member", "codex"]\n'
         + (
             '\n[mcp_servers.unreviewed]\ncommand = "/tmp/unreviewed"\n'
             if extra_servers else ""
@@ -29,8 +33,8 @@ def _project_configs(
     servers = {
         "pipeline-team": {
             "type": "stdio",
-            "command": "${CLAUDE_PROJECT_DIR:-.}/bin/pipeline",
-            "args": ["team", "serve", "--member", "claude"],
+            "command": "git",
+            "args": ["--exec-path=./pipeline", "pipeline-team", "--member", "claude"],
         }
     }
     if extra_servers:

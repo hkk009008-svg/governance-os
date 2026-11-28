@@ -10,64 +10,80 @@ import pytest
 
 import team
 import team_store
-from team_test_support import make_repo
+from team_test_support import (
+    make_symlink, posix_permissions, private_store_directory,
+    repo_factory as repo_factory, team_repo as team_repo,
+)
 
 
-def test_store_directory_symlink_is_refused(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "repo")
+def test_store_directory_symlink_is_refused(team_repo: Path, tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
-    (repo / ".git" / "pipeline-team").symlink_to(outside, target_is_directory=True)
+    directory = team_store.mailbox_path((team_repo / ".git").resolve()).parent
+    if os.name == "nt":
+        import team_windows
 
-    with pytest.raises(team.TeamError, match="real directory"):
-        team.Team(repo, "codex")
+        team_windows.user_store_root(create=True)
+    make_symlink(directory, outside, directory=True)
+
+    error = ValueError if os.name == "nt" else team.TeamError
+    with pytest.raises(error, match="real directory|reparse"):
+        team.Team(team_repo, "codex")
     assert list(outside.iterdir()) == []
 
 
-def test_store_file_symlink_is_refused(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "repo")
-    directory = repo / ".git" / "pipeline-team"
-    directory.mkdir(mode=0o700)
+def test_store_file_symlink_is_refused(team_repo: Path, tmp_path: Path) -> None:
+    store = team_store.mailbox_path((team_repo / ".git").resolve())
+    private_store_directory(store.parent)
     outside = tmp_path / "outside.sqlite3"
     outside.write_bytes(b"unchanged")
-    (directory / "messages.sqlite3").symlink_to(outside)
+    make_symlink(store, outside)
 
-    with pytest.raises(team.TeamError, match="regular file"):
-        team.Team(repo, "codex")
+    with pytest.raises(team.TeamError, match="regular file|reparse"):
+        team.Team(team_repo, "codex")
     assert outside.read_bytes() == b"unchanged"
 
 
-def test_store_file_hardlink_is_refused(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "repo")
-    directory = repo / ".git" / "pipeline-team"
-    directory.mkdir(mode=0o700)
+def test_store_file_hardlink_is_refused(team_repo: Path, tmp_path: Path) -> None:
+    store = team_store.mailbox_path((team_repo / ".git").resolve())
+    private_store_directory(store.parent)
     outside = tmp_path / "outside.sqlite3"
-    outside.write_bytes(b"")
-    os.chmod(outside, 0o600)
-    os.link(outside, directory / "messages.sqlite3")
+    store.write_bytes(b"")
+    store.chmod(0o600)
+    os.link(store, outside)
 
     with pytest.raises(team.TeamError, match="one filesystem name"):
-        team.Team(repo, "codex")
+        team.Team(team_repo, "codex")
     assert outside.read_bytes() == b""
 
 
-def test_store_path_is_revalidated_before_every_open(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "repo")
-    member = team.Team(repo, "codex")
+def test_store_path_is_revalidated_before_every_open(team_repo: Path, tmp_path: Path) -> None:
+    member = team.Team(team_repo, "codex")
     store = member.store_path
     outside = tmp_path / "outside.sqlite3"
     store.replace(outside)
-    store.symlink_to(outside)
+    make_symlink(store, outside)
 
-    with pytest.raises(team.TeamError, match="regular file"):
+    with pytest.raises(team.TeamError, match="regular file|reparse"):
         member.send("claude", "must not escape", idempotency_key="escape")
 
 
+def test_replaced_regular_store_is_refused(team_repo: Path, tmp_path: Path) -> None:
+    member = team.Team(team_repo, "codex")
+    store = member.store_path
+    original = tmp_path / "original.sqlite3"
+    store.replace(original)
+    store.write_bytes(original.read_bytes())
+    store.chmod(0o600)
+    with pytest.raises(team.TeamError, match="replaced"):
+        member.status()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX lstat can see an unlinked sidecar")
 def test_unlinked_sidecar_snapshot_is_a_safe_close_race(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    team_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = make_repo(tmp_path / "repo")
-    member = team.Team(repo, "codex")
+    member = team.Team(team_repo, "codex")
     sidecar = Path(f"{member.store_path}-shm")
     sidecar.write_bytes(b"")
     sidecar.chmod(0o600)
@@ -89,9 +105,9 @@ def test_unlinked_sidecar_snapshot_is_a_safe_close_race(
 
 
 def test_failed_post_open_validation_closes_connection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    team_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    member = team.Team(make_repo(tmp_path / "repo"), "codex")
+    member = team.Team(team_repo, "codex")
     calls = 0
 
     def fail_after_open(_common: Path, _store: Path) -> tuple[int, int]:
@@ -118,9 +134,9 @@ def test_failed_post_open_validation_closes_connection(
 
 
 def test_store_schema_and_compatibility_trigger_bound_json_message_ids(
-    tmp_path: Path,
+    team_repo: Path,
 ) -> None:
-    member = team.Team(make_repo(tmp_path / "repo"), "codex")
+    member = team.Team(team_repo, "codex")
     connection = sqlite3.connect(member.store_path)
     try:
         table_sql = connection.execute(
@@ -137,21 +153,21 @@ def test_store_schema_and_compatibility_trigger_bound_json_message_ids(
     assert f"NEW.id > {team.MAX_MESSAGE_ID}" in trigger_sql
 
 
-def test_group_or_world_accessible_store_is_refused(tmp_path: Path) -> None:
-    repo = make_repo(tmp_path / "repo")
-    directory = repo / ".git" / "pipeline-team"
+@posix_permissions
+def test_group_or_world_accessible_store_is_refused(team_repo: Path) -> None:
+    directory = team_store.mailbox_path(team_repo / ".git").parent
     directory.mkdir(mode=0o755)
     os.chmod(directory, 0o755)
 
     with pytest.raises(team.TeamError, match="group/world"):
-        team.Team(repo, "codex")
+        team.Team(team_repo, "codex")
 
 
 def test_repo_root_must_be_exact_and_ignores_git_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    repo_factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = make_repo(tmp_path / "repo")
-    other = make_repo(tmp_path / "other")
+    repo = repo_factory()
+    other = repo_factory("other")
     subdirectory = repo / "subdirectory"
     subdirectory.mkdir()
     monkeypatch.setenv("GIT_DIR", str(other / ".git"))
@@ -162,30 +178,29 @@ def test_repo_root_must_be_exact_and_ignores_git_environment(
     assert instance.common_dir == (repo / ".git").resolve()
 
 
+@posix_permissions
 def test_group_or_world_writable_git_common_directory_is_refused(
-    tmp_path: Path,
+    team_repo: Path,
 ) -> None:
-    repo = make_repo(tmp_path / "repo")
-    common = repo / ".git"
+    common = team_repo / ".git"
     common.chmod(common.stat().st_mode | 0o020)
 
     with pytest.raises(team.TeamError, match="Git common directory.*writable"):
-        team.Team(repo, "codex")
+        team.Team(team_repo, "codex")
 
 
+@posix_permissions
 def test_git_common_directory_owned_by_another_user_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    team_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = make_repo(tmp_path / "repo")
     different_uid = os.geteuid() + 1
     monkeypatch.setattr(team_store.os, "geteuid", lambda: different_uid)
 
     with pytest.raises(team.TeamError, match="Git common directory.*owned"):
-        team.Team(repo, "codex")
+        team.Team(team_repo, "codex")
 
 
 @pytest.mark.parametrize("value", (float("nan"), float("inf"), -float("inf")))
-def test_nonfinite_waits_are_refused(tmp_path: Path, value: float) -> None:
-    repo = make_repo(tmp_path / "repo")
+def test_nonfinite_waits_are_refused(team_repo: Path, value: float) -> None:
     with pytest.raises(team.TeamError, match="wait_seconds"):
-        team.Team(repo, "codex").wait(wait_seconds=value)
+        team.Team(team_repo, "codex").wait(wait_seconds=value)

@@ -60,11 +60,38 @@ whose request is gone is an advisory, not a veto.
 
 ## Troubleshoot
 
+On Windows, open this checkout as the trusted project in both Codex and
+Claude Code in the Claude desktop app. Each project's stdio binding starts
+the checked-in team adapter with Git for Windows installed in the protected
+`Program Files/Git` location and available as `git` on PATH. A Windows Python 3.13+
+installation must be available as `python.exe` on the desktop apps' PATH
+or under `.venv/Scripts` in the primary checkout. From the project root,
+run the two adapter handshakes in a disposable repository with:
+
+```powershell
+python pipeline/cli.py preflight --member codex --member claude
+```
+
+The handshakes exercise the configured commands. An already-running session
+can use the same mailbox through its own shell while MCP configuration
+reloads. From this checkout, run the following with your own member label
+(`codex` or `claude`):
+
+```powershell
+python pipeline/cli.py team call --member codex team_status
+```
+
+For a call with arguments, append `--stdin` and pipe a UTF-8 JSON object.
+For `team_wait`, use the `resume_cursor` from your status as `after_id`.
+The receiving session must call `team_wait` to receive a queued message.
+
 - Missing team tool: reopen the repository in the app and run `preflight`.
 - AGY not connected: refresh the workspace `pipeline-team` plugin and approve
   the exact `mcp(pipeline-team/*)` permission.
 - Queued but unacknowledged: continue independent work; do not infer assent.
-- Store refusal: restore owner-only, non-symlinked state under the Git common
-  directory's `pipeline-team` entry.
+- Store refusal: inspect the directory reported by the transport. POSIX uses
+  the Git common directory's `pipeline-team` entry. Windows uses a private
+  repository-specific directory under LocalAppData. Both require a private
+  database and sidecars.
 - Artifact refusal: run `review validate` and fix the reported binding, range,
   identity, or evidence error.

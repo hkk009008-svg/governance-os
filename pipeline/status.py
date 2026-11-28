@@ -69,7 +69,8 @@ def collect_git(repo_root: Path) -> dict:
 
 def _cache_enabled() -> bool:
     """Opt-out switch for the dashboard cache (tests and probes set it to 0)."""
-    return os.environ.get("PIPELINE_STATUS_CACHE", "1") != "0"
+    # The optional review cache under .git uses POSIX ownership and modes.
+    return os.name != "nt" and os.environ.get("PIPELINE_STATUS_CACHE", "1") != "0"
 
 
 def _entry_digest(entry: os.DirEntry, info: os.stat_result) -> str:

@@ -175,7 +175,7 @@ class McpServer:
             return tool_result(
                 {"error": detail, "grants_authority": False}, error=True
             )
-        except (OverflowError, sqlite3.Error, TeamError, TypeError, ValueError) as exc:
+        except (OSError, OverflowError, sqlite3.Error, TeamError, TypeError, ValueError) as exc:
             return tool_result({"error": str(exc), "grants_authority": False}, error=True)
 
     def dispatch(self, request: dict) -> dict | None:
@@ -262,7 +262,7 @@ class McpServer:
             if response is not None:
                 try:
                     sys.stdout.write(
-                        json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+                        json.dumps(response, ensure_ascii=True, separators=(",", ":"))
                         + "\n"
                     )
                     sys.stdout.flush()

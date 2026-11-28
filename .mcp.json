@@ -2,8 +2,8 @@
   "mcpServers": {
     "pipeline-team": {
       "type": "stdio",
-      "command": "${CLAUDE_PROJECT_DIR:-.}/bin/pipeline",
-      "args": ["team", "serve", "--member", "claude"]
+      "command": "git",
+      "args": ["--exec-path=./pipeline", "pipeline-team", "--member", "claude"]
     }
   }
 }

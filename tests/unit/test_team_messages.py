@@ -11,12 +11,7 @@ import pytest
 
 import team
 import team_store
-from team_test_support import make_repo
-
-
-@pytest.fixture
-def team_repo(tmp_path: Path) -> Path:
-    return make_repo(tmp_path / "repo")
+from team_test_support import repo_factory as repo_factory, team_repo as team_repo
 
 
 def test_queue_acknowledgement_and_reply_are_distinct(team_repo: Path) -> None:
@@ -433,9 +428,9 @@ def test_message_ids_are_bounded_to_the_portable_transport_range(
         codex.wait(after_id=team.MAX_MESSAGE_ID + 1)
 
 
-def test_each_repository_gets_a_separate_store(tmp_path: Path) -> None:
-    left = make_repo(tmp_path / "left")
-    right = make_repo(tmp_path / "right")
+def test_each_repository_gets_a_separate_store(repo_factory) -> None:
+    left = repo_factory("left")
+    right = repo_factory("right")
     left_team = team.Team(left, "codex")
     right_team = team.Team(right, "codex")
 

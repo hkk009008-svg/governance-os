@@ -11,11 +11,22 @@ import pytest
 import harness_preflight as preflight
 
 
+MEMBERS = ("codex", "claude") if os.name == "nt" else ("codex", "claude", "agy")
+
+
 def test_checked_in_adapters_complete_real_handshakes(repo_root: Path) -> None:
-    results = preflight.check_team_handshakes(repo_root)
+    results = preflight.check_team_handshakes(repo_root, MEMBERS)
 
     assert all(result.ok for result in results), [result.detail for result in results]
-    assert {result.harness for result in results} == {"codex", "claude", "agy"}
+    assert {result.harness for result in results} == set(MEMBERS)
+
+
+def test_configured_adapters_take_precedence_over_git_alias(repo_root: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "alias.pipeline-team")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "version")
+    rows = preflight.check_team_handshakes(repo_root, ("codex", "claude"))
+    assert all(row.ok for row in rows), [row.detail for row in rows]
 
 
 def test_handshake_waits_for_initialize_response_before_later_frames(
@@ -24,19 +35,32 @@ def test_handshake_waits_for_initialize_response_before_later_frames(
     server = tmp_path / "strict_server.py"
     server.write_text(
         """import json
-import select
+import queue
 import sys
+import threading
 
-initialize = json.loads(sys.stdin.readline())
-if select.select([sys.stdin], [], [], 0.05)[0]:
+frames = queue.Queue()
+def receive():
+    for line in sys.stdin:
+        frames.put(json.loads(line))
+reader = threading.Thread(target=receive)
+reader.start()
+
+initialize = frames.get()
+try:
+    frames.get(timeout=0.05)
+except queue.Empty:
+    pass
+else:
     print(json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -1}}), flush=True)
     raise SystemExit(7)
 print(json.dumps({"jsonrpc": "2.0", "id": initialize["id"], "result": {}}), flush=True)
-json.loads(sys.stdin.readline())
-listed = json.loads(sys.stdin.readline())
+frames.get()
+listed = frames.get()
 print(json.dumps({"jsonrpc": "2.0", "id": listed["id"], "result": {"tools": []}}), flush=True)
-status = json.loads(sys.stdin.readline())
+status = frames.get()
 print(json.dumps({"jsonrpc": "2.0", "id": status["id"], "result": {}}), flush=True)
+reader.join()
 """,
         encoding="utf-8",
     )
@@ -62,10 +86,10 @@ def test_operational_handshake_strips_ambient_discovery_only_mode(
     monkeypatch.setenv("PIPELINE_TEAM_DISCOVERY_ONLY", "1")
     monkeypatch.setattr(preflight, "_run_handshake", run)
 
-    rows = preflight.check_team_handshakes(repo_root)
+    rows = preflight.check_team_handshakes(repo_root, MEMBERS)
 
     assert all(row.ok for row in rows), [row.detail for row in rows]
-    assert len(observed) == 3
+    assert len(observed) == len(MEMBERS)
     assert all("PIPELINE_TEAM_DISCOVERY_ONLY" not in env for env in observed)
 
 
@@ -77,7 +101,7 @@ def test_empty_success_is_a_handshake_failure(repo_root: Path, monkeypatch) -> N
 
     monkeypatch.setattr(preflight, "_run_handshake", lambda *_a, **_k: Completed())
 
-    results = preflight.check_team_handshakes(repo_root)
+    results = preflight.check_team_handshakes(repo_root, MEMBERS)
 
     assert all(not result.ok for result in results)
     assert all("empty" in result.detail for result in results)

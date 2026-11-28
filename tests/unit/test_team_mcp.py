@@ -8,16 +8,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 import team
 import team_mcp
-from team_test_support import McpProcess, git, make_repo
-
-
-@pytest.fixture
-def team_repo(tmp_path: Path) -> Path:
-    return make_repo(tmp_path / "repo")
+import team_store
+from team_test_support import McpProcess, git, repo_factory as repo_factory, team_repo as team_repo
 
 
 def test_linked_worktrees_share_one_store(team_repo: Path, tmp_path: Path) -> None:
@@ -404,7 +398,7 @@ def test_discovery_only_handshake_does_not_create_or_touch_team_state(
     ]
     assert responses[2]["result"]["isError"] is True
     common = Path(git(team_repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-    assert not (common / "pipeline-team").exists()
+    assert not team_store.mailbox_path(common).parent.exists()
 
 
 def test_oversized_request_tail_cannot_execute_as_a_second_request(
