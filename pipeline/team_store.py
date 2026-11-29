@@ -139,15 +139,34 @@ def _validate_windows_store(store: Path) -> tuple[int, int]:
         raise TeamError("team store must be one regular file with one filesystem name")
     team_windows.validate_private(store)
     for suffix in ("-wal", "-shm", "-journal"):
-        path = Path(f"{store}{suffix}")
-        try:
-            sidecar = path.lstat()
-            if not stat.S_ISREG(sidecar.st_mode) or sidecar.st_nlink != 1:
-                raise TeamError(f"team store {suffix[1:]} sidecar must be one regular file with one filesystem name")
-            team_windows.validate_private(path)
-        except FileNotFoundError:
-            continue  # The last connection can remove a sidecar.
+        _validate_windows_sidecar(Path(f"{store}{suffix}"), suffix[1:])
     return info.st_dev, info.st_ino
+
+
+def _validate_windows_sidecar(path: Path, kind: str) -> None:
+    """Require a private single-link file or observe SQLite removing the name."""
+    for delay in (0, 0.001, 0.003, 0.010):
+        if delay:
+            time.sleep(delay)
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink not in (0, 1):
+                raise TeamError(f"team store {kind} sidecar must be one regular file with one filesystem name")
+            if info.st_nlink == 1:
+                team_windows.validate_private(path)
+                return
+            # A Windows directory lookup can leave nlink unknown after a sharing error.
+            failure = TeamError(f"team store {kind} sidecar link count could not be verified")
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            failure = error
+    # An ACL read can fail with ERROR_NOT_FOUND during the final unlink.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise failure
 
 
 def _validate_store_path(common_dir: Path, store: Path) -> tuple[int, int]:

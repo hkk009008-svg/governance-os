@@ -84,6 +84,16 @@ python pipeline/cli.py team call --member codex team_status
 For a call with arguments, append `--stdin` and pipe a UTF-8 JSON object.
 For `team_wait`, use the `resume_cursor` from your status as `after_id`.
 The receiving session must call `team_wait` to receive a queued message.
+While working in another project, both apps can use the same Pipeline checkout
+explicitly. For example, Claude can read this checkout's inbox from AutoMarket:
+
+```powershell
+python -X utf8 C:/governance-os/pipeline/cli.py team call --repo-root C:/governance-os --member claude team_wait
+```
+
+To verify a live exchange, send a question and have the other app answer with
+`reply_to` set to its ID. Read that answer through your own `team_wait`.
+A status call reports the store path if the two apps appear to see different inboxes.
 
 - Missing team tool: reopen the repository in the app and run `preflight`.
 - AGY not connected: refresh the workspace `pipeline-team` plugin and approve

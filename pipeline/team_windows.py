@@ -95,9 +95,12 @@ def _known_folder(folder_id: str) -> Path:
                 raise ValueError("team transport known folder contains a reparse point")
         # Verify the existing parent chain cannot be replaced by another user.
         # Normal drive roots let users create sibling directories (FILE_ADD_SUBDIRECTORY).
+        # User data folders can also have package or capability grants. Windows
+        # checks the user's rights as well as the AppContainer's rights.
         trusted = {_SYSTEM, _ADMINS, _INSTALLER, _current_user()[0]}
         for part in folder.parents:
-            _assert_system_path(part, trusted, _WRITE_RIGHTS & ~0x0004)
+            _assert_system_path(part, trusted, _WRITE_RIGHTS & ~0x0004,
+                                app_containers=folder_id == _LOCAL_APP_DATA)
         return folder
     finally:
         _api("ole32", "CoTaskMemFree", None, _P)(text)
@@ -145,17 +148,33 @@ def _assert_user_owner(owner: str) -> str:
     return user
 
 
-def _assert_system_path(path: Path, trusted: set[str], forbidden: int) -> None:
+def _app_container(sid: str) -> bool:
+    """A package (S-1-15-2) or capability (S-1-15-3) SID. It names no Windows user.
+
+    Windows evaluates such an entry only for a lowbox token, and gives that token no more
+    than its own user is granted. So the entry cannot give another user access.
+    """
+    return sid.startswith(("S-1-15-2-", "S-1-15-3-"))
+
+
+def _assert_system_path(
+    path: Path, trusted: set[str], forbidden: int, *, app_containers: bool = False
+) -> None:
     owner, grants = _security(path)
     if owner not in trusted or any(
         not (flags & 0x08) and mask & forbidden and sid not in (trusted | {_OWNER_RIGHTS})
+        and not (app_containers and _app_container(sid))
         for flags, mask, sid in grants
     ):
         raise ValueError("Windows system path is writable by another principal")
 
 
-def validate_private(path: Path) -> None:
-    """Require a regular, non-reparse object private to this user and OS administrators."""
+def validate_private(path: Path, *, known_folder: bool = False) -> None:
+    """Require a regular, non-reparse object private to this user and OS administrators.
+
+    ``known_folder`` is for the user's own LocalAppData only: an app-container entry there
+    is not another principal. The mailbox under it gets its own DACL and stays strict.
+    """
     path = Path(path)
     info = path.lstat()
     if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -166,7 +185,10 @@ def validate_private(path: Path) -> None:
     # Python's 0o700 DACL uses OWNER RIGHTS, which denotes the owner verified here.
     trusted = {_assert_user_owner(owner), _ADMINS, _SYSTEM, _OWNER_RIGHTS}
     # Include inherit-only grants: SQLite's new WAL/SHM files inherit these.
-    if any(mask and sid not in trusted for _, mask, sid in grants):
+    if any(
+        mask and sid not in trusted and not (known_folder and _app_container(sid))
+        for _, mask, sid in grants
+    ):
         raise ValueError("private team storage grants access to another Windows principal")
     if stat.S_ISDIR(info.st_mode) and not any(
         flags & 0x03 == 0x03 and not (flags & 0x04) and mask for flags, mask, _ in grants
@@ -201,7 +223,7 @@ def secure_directory(path: Path) -> None:
 def user_store_root(*, create: bool = True) -> Path:
     """Return the current user's private transport root; optionally create it."""
     local = _known_folder(_LOCAL_APP_DATA)
-    validate_private(local)
+    validate_private(local, known_folder=True)
     root = local / "PipelineDesktopTeam"
     if create:
         secure_directory(root)
