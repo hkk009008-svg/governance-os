@@ -31,6 +31,8 @@ with `--desktop`.
 
 ## Formal review
 
+For a review requiring frontier judgment, select the current best model for the task from the eligible independent family. Check the provider catalog and the actual session identity. The exact reviewer ID must be admitted by the policy governing the review. If the best available model is missing, report that ID and leave the verdict open. Nominate new exact IDs in `config/model-families.toml` and review the change under the existing policy before adoption. Earlier receipts keep the model IDs they recorded.
+
 For `material-behavior` or `high-risk-control`, commit the candidate, then:
 
 ```bash

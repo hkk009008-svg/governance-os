@@ -54,6 +54,26 @@ def test_high_risk_pair_requires_current_different_families() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("reviewer", "family", "other_family_author", "same_family_author"),
+    [
+        ("claude-fable-5-2", "claude", "gpt-6.2-astra", "claude-fable-5-1"),
+        ("gpt-6.2-astra", "gpt", "claude-fable-5-2", "gpt-5.6-sol"),
+    ],
+)
+def test_nominated_reviewers_admit_only_cross_family_pairs(
+    reviewer: str, family: str, other_family_author: str, same_family_author: str
+) -> None:
+    assert model.model_is_current_reviewer(reviewer)
+    assert model.MODEL_ID_REGISTRY[reviewer] == family
+    assert model.models_are_current_review_pair(other_family_author, reviewer)
+    assert not model.models_are_current_review_pair(same_family_author, reviewer)
+
+
+def test_previously_admitted_review_pair_remains_available() -> None:
+    assert model.models_are_current_review_pair("gpt-5.6-sol", "claude-fable-5-1")
+
+
 def test_risk_profiles_are_small_and_proportional() -> None:
     assert not model.review_profile_for("ordinary-local").requires_non_author_review
     assert model.review_profile_for("material-behavior").requires_exact_range
@@ -71,15 +91,27 @@ def test_configuration_loader_fails_closed(tmp_path: Path) -> None:
         model.load_model_families(bad)
 
 
-def test_unregistered_point_release_may_author_but_never_review() -> None:
-    assert "claude-fable-5-2" not in model.MODEL_ID_REGISTRY
-    assert model.model_family("claude-fable-5-2") == "claude"
-    assert model.model_family_matches_member("claude-fable-5-2", "claude")
-    assert model.model_is_current_author("claude-fable-5-2")
-    assert not model.model_is_current_reviewer("claude-fable-5-2")
-    assert model.models_are_current_review_pair("claude-fable-5-2", "gpt-5.6-sol")
-    assert not model.models_are_current_review_pair("claude-fable-5-2", "claude-opus-5")
-    assert not model.models_are_current_review_pair("gpt-5.6-sol", "claude-fable-5-2")
+@pytest.mark.parametrize(
+    ("unlisted", "family", "other_family", "same_family"),
+    [
+        ("claude-unlisted-test", "claude", "gpt-5.6-sol", "claude-opus-5"),
+        ("gpt-unlisted-test", "gpt", "claude-opus-5", "gpt-5.6-sol"),
+    ],
+)
+def test_unregistered_point_release_may_author_but_never_review(
+    unlisted: str, family: str, other_family: str, same_family: str
+) -> None:
+    assert unlisted not in model.MODEL_ID_REGISTRY
+    assert model.model_family(unlisted) == family
+    assert model.model_family_matches_member(unlisted, "codex" if family == "gpt" else "claude")
+    assert model.model_is_current_author(unlisted)
+    assert not model.model_is_current_reviewer(unlisted)
+    assert model.models_are_current_review_pair(unlisted, other_family)
+    assert not model.models_are_current_review_pair(unlisted, same_family)
+    assert not model.models_are_current_review_pair(other_family, unlisted)
+
+
+def test_other_unregistered_author_ids_keep_their_family() -> None:
     assert model.model_is_current_author("gemini-9-pro-high")
     assert model.model_is_current_author("codex-openai-gpt-7-nova")
 
