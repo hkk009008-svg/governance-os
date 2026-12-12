@@ -296,17 +296,26 @@ def repository_git() -> str:
     executable = git / "cmd" / "git.exe"
     privileged = {_ADMINS, _SYSTEM, _INSTALLER}
     invalid = f"Pipeline requires a real system Git for Windows installation under {git}"
-    # x64, ARM64, and 32-bit installations; Git's checked directory admits no other.
-    machine = next((
-        git / name for name in ("mingw64", "clangarm64", "mingw32")
+    # The launcher's MSYS2 environment: ucrt64 from Git for Windows 2.56, mingw64
+    # before it, clangarm64 on ARM64, mingw32 for 32-bit builds. Every one present
+    # is checked, so a directory an upgrade left behind cannot be the one the
+    # launcher runs; Git's checked directory admits no other.
+    machines = [
+        git / name for name in ("ucrt64", "mingw64", "clangarm64", "mingw32")
         if (git / name / "bin" / "git.exe").exists()
-    ), None)
-    if machine is None:
-        raise ValueError(invalid)
-    real = machine / "bin" / "git.exe"
-    for part in (base, git, executable.parent, executable, machine, real.parent, real):
+    ]
+    if not machines:
+        raise ValueError(
+            f"{invalid}: none of its ucrt64, mingw64, clangarm64, or mingw32 "
+            "directories has bin\\git.exe"
+        )
+    executables = {executable, *(machine / "bin" / "git.exe" for machine in machines)}
+    parts = [base, git, executable.parent, executable]
+    for machine in machines:
+        parts += [machine, machine / "bin", machine / "bin" / "git.exe"]
+    for part in parts:
         info = part.lstat()
-        expect_kind = stat.S_ISREG if part in (executable, real) else stat.S_ISDIR
+        expect_kind = stat.S_ISREG if part in executables else stat.S_ISDIR
         if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or not expect_kind(info.st_mode):
             raise ValueError(f"{invalid}: {part} is a link or of the wrong kind")
         try:

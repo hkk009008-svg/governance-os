@@ -197,24 +197,41 @@ def _fake_git_installation(root: Path, machine: str = "mingw64") -> Path:
     return root
 
 
-def test_repository_git_checks_the_executable_the_launcher_runs(tmp_path, monkeypatch):
-    programs = _fake_git_installation(tmp_path / "Program Files")
-    monkeypatch.setattr(team_windows, "_known_folder", lambda _: programs)
-    weak = programs / "Git" / "mingw64" / "bin" / "git.exe"
-
+def _git_security(monkeypatch, weak_paths):
     def security(path, owner_only=False):
         grants = [(0, 0x001F01FF, team_windows._SYSTEM), (0, 0x001200A9, "S-1-5-32-545")]
-        if Path(path) == weak:
+        if Path(path) in weak_paths:
             grants.append((0, 0x001301BF, "S-1-5-32-545"))  # Users: modify
         return team_windows._ADMINS, grants
 
     monkeypatch.setattr(team_windows, "_security", security)
+
+
+# ucrt64 replaced mingw64 in Git for Windows 2.56; clangarm64 is the ARM64 layout.
+@pytest.mark.parametrize("machine", ["ucrt64", "mingw64", "clangarm64", "mingw32"])
+def test_repository_git_checks_the_executable_the_launcher_runs(tmp_path, monkeypatch, machine):
+    programs = _fake_git_installation(tmp_path / "Program Files", machine)
+    monkeypatch.setattr(team_windows, "_known_folder", lambda _: programs)
+    weak = {programs / "Git" / machine / "bin" / "git.exe"}
+    _git_security(monkeypatch, weak)
     with pytest.raises(
-        ValueError, match=r"real system Git for Windows .*mingw64.*git\.exe: .*writable by another principal"
+        ValueError, match=rf"real system Git for Windows .*{machine}.*git\.exe: .*writable by another principal"
     ):
         team_windows.repository_git()
-    weak = programs / "elsewhere"
+    weak.clear()
     assert team_windows.repository_git() == str(programs / "Git" / "cmd" / "git.exe")
-    (programs / "Git" / "mingw64" / "bin" / "git.exe").unlink()
-    with pytest.raises(ValueError, match="real system Git for Windows"):
+    (programs / "Git" / machine / "bin" / "git.exe").unlink()
+    with pytest.raises(ValueError, match="real system Git for Windows .*none of its ucrt64"):
         team_windows.repository_git()
+
+
+def test_repository_git_checks_an_environment_an_upgrade_left_behind(tmp_path, monkeypatch):
+    programs = _fake_git_installation(tmp_path / "Program Files", "ucrt64")
+    _fake_git_installation(programs, "mingw64")
+    monkeypatch.setattr(team_windows, "_known_folder", lambda _: programs)
+    weak = {programs / "Git" / "mingw64" / "bin"}
+    _git_security(monkeypatch, weak)
+    with pytest.raises(ValueError, match=r"mingw64.bin: .*writable by another principal"):
+        team_windows.repository_git()
+    weak.clear()
+    assert team_windows.repository_git() == str(programs / "Git" / "cmd" / "git.exe")

@@ -8,10 +8,13 @@ macOS. This page covers what differs. Executable code outranks this prose.
 - Git for Windows installed for all users under `Program Files\Git` (2.31 or
   newer). Pipeline's Python code runs `Git\cmd\git.exe` by absolute path,
   never a `git.exe` from the current directory or `PATH`, and requires it and
-  the `mingw64`, `clangarm64`, or `mingw32` `bin\git.exe` it starts to be real
-  files that other users cannot write. A per-user, portable, or bundled Git
-  is refused. Preflight still starts `git` by name from the checkout, as the
-  apps do, and `bin/pipeline` uses the Git of the shell that runs it.
+  the `bin\git.exe` it starts to be real files that other users cannot write.
+  That second file lives under `ucrt64` from Git for Windows 2.56, `mingw64`
+  before it, `clangarm64` on ARM64, or `mingw32`; every one present is
+  checked, a directory left by an upgrade included. A per-user, portable, or
+  bundled Git is refused. Preflight still starts `git` by name from the
+  checkout, as the apps do, and `bin/pipeline` uses the Git of the shell that
+  runs it.
 - 64-bit Python 3.13 or newer, which `py -3.13` picks when both are
   installed (a 32-bit Python looks in `Program Files (x86)`). The Windows
   mailbox refuses older versions; 3.11 and 3.12 run only the tests that open
