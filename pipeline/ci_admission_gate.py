@@ -25,6 +25,11 @@ committed review at all. This gate closes exactly that gap and nothing more:
      parent already contained by Reviewed head.
      A current FAIL blocks until superseded; valid remediation carries the
      failed report's reviewed range forward instead of orphaning it.
+     Whether a report exists and blocks is judged by structure alone, so
+     retiring its model from config/model-families.toml cannot erase a FAIL;
+     only a GO or NITS must also pass today's model admission. A canonical
+     report in the range that is not structurally valid blocks: its verdict
+     cannot be read, so it is never guessed.
      Repository bytes cannot attest which provider actually executed a review;
      protected external review identity/rules remain a separate requirement.
 
@@ -37,27 +42,32 @@ from __future__ import annotations
 
 import argparse
 import os
+import subprocess
 import sys
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
-for _path in (_REPO_ROOT, _SCRIPTS_DIR):
-    if _path not in sys.path:
-        sys.path.insert(0, _path)
+# Only pipeline/ goes on sys.path: with the checkout root there, a root-level
+# module named like a pipeline/ or standard-library module would replace it.
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
 import compact_pair_loop as pair  # noqa: E402
 import git_runner  # noqa: E402
-import mailbox_writer  # noqa: E402
 import protocol_mailbox  # noqa: E402
 
 # Authority surfaces: executable authority, side-effect gating, trust-granting
 # composition, instructions that members execute, and the integration gate
 # itself. Directory entries end with a slash and match by prefix; file entries
-# match exactly. Extending this list is itself an authority-surface change, so
-# the extension gets reviewed. Reference documents (README, ARCHITECTURE,
+# match whole paths; `:(glob)` entries are Git glob pathspecs. Every entry
+# matches case-insensitively (see `_surface_pathspecs`), because Windows and
+# macOS checkouts resolve a case variant onto the protected file. Extending
+# this list is itself an authority-surface change, so the extension gets
+# reviewed. Reference documents (README, ARCHITECTURE,
 # OPERATIONS) describe the harness rather than instruct it and keep
 # proportionate review instead.
 AUTHORITY_SURFACES: tuple[str, ...] = (
@@ -71,19 +81,57 @@ AUTHORITY_SURFACES: tuple[str, ...] = (
     ".mcp.json",
     ".github/workflows/",
     "config/",
-    ":(glob)tests/**/conftest.py",
     "AGENTS.md",
     "bin/pipeline",
     "CLAUDE.md",
-    "conftest.py",
     "coordination/mailbox/kinds.txt",
     "docs/protocol/",
-    "pyproject.toml",
-    "pytest.ini",
     "requirements-dev.txt",
     "pipeline/",
-    "setup.cfg",
-    "sitecustomize.py",
+    # Attributes decide which bytes a reviewed blob checks out as (eol, text,
+    # ident, working-tree-encoding), formal-artifact bytes included.
+    ":(glob)**/.gitattributes",
+    # pytest configuration and plugins. Discovery starts at each command-line
+    # path and walks upward, so a nested file outranks the root configuration.
+    ":(glob)**/conftest.py",
+    ":(glob)**/pyproject.toml",
+    ":(glob)**/pytest.ini",
+    ":(glob)**/.pytest.ini",
+    ":(glob)**/pytest.toml",
+    ":(glob)**/.pytest.toml",
+    ":(glob)**/setup.cfg",
+    ":(glob)**/tox.ini",
+    # Root-level import hijack points (pytest.py, sitecustomize.py, a module
+    # named after a pipeline/ or standard-library module, ...). Wherever the
+    # checkout root is on sys.path, a module, compiled module, extension, path
+    # file, or regular package there shadows the real one. In a glob pathspec
+    # `*` does not cross "/", so these match the root only.
+    ":(glob)*.py",
+    ":(glob)*.pyw",
+    ":(glob)*.pyc",
+    ":(glob)*.pyo",
+    ":(glob)*.pyd",
+    ":(glob)*.so",
+    ":(glob)*.pth",
+    ":(glob)*/__init__.*",
+    "_pytest/",
+    # Root-level programs. Windows resolves a bare command name in the current
+    # directory before PATH: CreateProcess tries .exe there, and cmd.exe every
+    # PATHEXT type. The desktop apps start the team adapter as `git` from the
+    # checkout root, so every default PATHEXT type is a surface, and .cpl,
+    # which some hosts add.
+    ":(glob)*.exe",
+    ":(glob)*.com",
+    ":(glob)*.bat",
+    ":(glob)*.cmd",
+    ":(glob)*.vbs",
+    ":(glob)*.vbe",
+    ":(glob)*.js",
+    ":(glob)*.jse",
+    ":(glob)*.wsf",
+    ":(glob)*.wsh",
+    ":(glob)*.msc",
+    ":(glob)*.cpl",
     # Load-bearing trust regressions and their shared fixture builders only;
     # ordinary UI, status, and app-readiness tests remain outside this boundary.
     "tests/unit/formal_review_support.py",
@@ -91,18 +139,25 @@ AUTHORITY_SURFACES: tuple[str, ...] = (
     "tests/unit/test_check_coordination.py",
     "tests/unit/test_ci_admission_gate.py",
     "tests/unit/test_ci_supply_chain.py",
+    "tests/unit/test_cli_dispatch.py",
     "tests/unit/test_codex_protocol_model.py",
     "tests/unit/test_compact_pair_loop.py",
     "tests/unit/test_git_runner.py",
     "tests/unit/test_governance_verify_all.py",
+    "tests/unit/test_import_identity.py",
     "tests/unit/test_mailbox_writer.py",
     "tests/unit/test_model_families_config.py",
     "tests/unit/test_protocol_mailbox.py",
+    "tests/unit/test_review_flow.py",
+    "tests/unit/test_safe_io.py",
     "tests/unit/test_team_mcp.py",
     "tests/unit/test_team_messages.py",
     "tests/unit/test_team_security.py",
-    "tox.ini",
-    "usercustomize.py",
+    "tests/unit/test_team_store_identity.py",
+    "tests/unit/test_team_store_windows_sidecar.py",
+    "tests/unit/test_team_test_support.py",
+    "tests/unit/test_team_windows.py",
+    "tests/unit/test_team_windows_app_container.py",
 )
 
 # Harness modules that only observe and render state. They grant, validate,
@@ -143,22 +198,143 @@ class Outcome:
     coverages: list[Coverage] = field(default_factory=list)
     blocking_failures: list[tuple[str, frozenset[str]]] = field(default_factory=list)
     skipped_reports: list[tuple[str, str]] = field(default_factory=list)
+    invalid_reports: list[tuple[str, str]] = field(default_factory=list)
     uncovered: dict[str, tuple[str, ...]] = field(default_factory=dict)
     artifact_mutations: list[str] = field(default_factory=list)
+    case_collisions: list[str] = field(default_factory=list)
 
     @property
     def admitted(self) -> bool:
-        return not self.uncovered and not self.blocking_failures and not self.artifact_mutations
+        return (
+            not self.uncovered
+            and not self.blocking_failures
+            and not self.invalid_reports
+            and not self.artifact_mutations
+            and not self.case_collisions
+        )
+
+
+def _git_bytes(root: Path, *args: str, input_data: bytes | None = None) -> bytes:
+    """Git's exact output bytes: artifact blobs and NUL-separated path lists.
+
+    A timeout is not an AdmissionError. Callers read some AdmissionErrors as
+    "this path is absent", and a hung read must never pass for that.
+    """
+
+    result = git_runner.run_git(root, args, mode="authority", input_data=input_data)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).decode("utf-8", "replace").strip()
+        raise AdmissionError(detail or f"git {' '.join(args)} failed")
+    return result.stdout
+
+
+def _blob_at(root: Path, commit: str, path: str) -> bytes | None:
+    """The file bytes at ``commit:path``, or None when the commit has none.
+
+    A path with no entry at ``commit`` is absent, and so is a submodule
+    (gitlink) entry, which holds no file: the caller then reads the base copy.
+    A failed read, an entry whose object this clone lacks, and any other entry
+    that names something but a blob raise, so they can never pass for an
+    absent report, as a failed ``git show`` did.
+    """
+
+    if "\n" in path or "\r" in path:
+        # cat-file reads one name per line and drops a trailing CR.
+        raise AdmissionError(f"cannot read a path with a line break: {_shown(path)}")
+    name = f"{commit}:{path}".encode("utf-8", "surrogateescape")
+    answer = _git_bytes(root, "cat-file", "--batch", input_data=name + b"\n")
+    header, separator, rest = answer.partition(b"\n")
+    if header == name + b" missing":
+        # cat-file also says "missing" for an entry whose object this clone
+        # lacks (a damaged object store), and Git before 2.51 for a gitlink,
+        # so the commit's own listing decides.
+        mode = _entry_mode(root, commit, path)
+        if mode is None or mode == b"160000":
+            return None
+        raise AdmissionError(
+            f"{_shown(path)} at {commit} names an object this repository does not have"
+        )
+    words = header.split(b" ")
+    if len(words) == 2 and words[1] == b"submodule":
+        return None  # a gitlink to a commit this repository lacks
+    if len(words) != 3 or not separator or not words[2].isdigit():
+        raise AdmissionError(f"git cat-file gave no object for {_shown(path)} at {commit}")
+    size = int(words[2])
+    if rest[size:] != b"\n":
+        raise AdmissionError(f"git cat-file returned a truncated {_shown(path)} at {commit}")
+    if words[1] == b"commit" and _entry_mode(root, commit, path) == b"160000":
+        return None
+    if words[1] != b"blob":
+        raise AdmissionError(f"{_shown(path)} at {commit} is a {words[1].decode('ascii', 'replace')}, not a file")
+    return rest[:size]
+
+
+def _entry_mode(root: Path, commit: str, path: str) -> bytes | None:
+    """The mode of the tree entry named exactly ``path`` at ``commit``, or None.
+
+    Git rewrites a pathspec (a backslash on Windows, ".", ".." and empty
+    segments), and an argument cannot carry bytes that are not UTF-8, so such
+    a name is refused rather than looked up as another one.
+    """
+
+    if (
+        "\\" in path
+        or any(part in ("", ".", "..") for part in path.split("/"))
+        or any("\ud800" <= char <= "\udfff" for char in path)
+    ):
+        raise AdmissionError(f"cannot confirm what {_shown(path)} names at {commit}")
+    listing = _git_bytes(
+        root, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", path
+    )
+    for record in listing.split(b"\0"):
+        meta, tab, entry = record.partition(b"\t")
+        if tab and entry == path.encode("utf-8"):
+            return meta.split(b" ", 1)[0]
+    return None
+
+
+_C_ESCAPES = {
+    0x07: "\\a", 0x08: "\\b", 0x09: "\\t", 0x0A: "\\n", 0x0B: "\\v",
+    0x0C: "\\f", 0x0D: "\\r", 0x22: '\\"', 0x5C: "\\\\",
+}
+
+
+def _shown(path: str) -> str:
+    """A path for a report line: as it is, or quoted as Git quotes it.
+
+    Bytes that are not UTF-8 (held as surrogates) would crash a UTF-8 stdout,
+    and control, format, and line-separator characters can break or disguise
+    the line, so such a name, or one with a quote or backslash that its quoted
+    form could be confused with, is shown with Git's quoting.
+    """
+
+    if not any(
+        char in '"\\' or unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        for char in path
+    ):
+        return path
+    raw = b"".join(
+        # A surrogate that no undecodable byte became has no bytes to show.
+        char.encode("utf-8", "backslashreplace" if "\ud800" <= char < "\udc80" else "surrogateescape")
+        for char in path
+    )
+    shown = "".join(
+        _C_ESCAPES.get(byte) or (chr(byte) if 0x20 <= byte < 0x7F else f"\\{byte:03o}")
+        for byte in raw
+    )
+    return f'"{shown}"'
 
 
 def _git(root: Path, *args: str, input_data: str | None = None) -> str:
-    result = git_runner.run_git(
-        root, args, mode="authority", text=True, input_data=input_data
+    """Git's output as text, decoded as UTF-8 in this process, never by locale."""
+
+    raw = _git_bytes(
+        root, *args, input_data=None if input_data is None else input_data.encode("utf-8")
     )
-    if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip()
-        raise AdmissionError(detail or f"git {' '.join(args)} failed")
-    return result.stdout
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AdmissionError(f"git {args[0]} output is not UTF-8") from exc
 
 
 def resolve_range(root: Path, base: str | None, head: str | None) -> tuple[str, str]:
@@ -183,48 +359,144 @@ def resolve_range(root: Path, base: str | None, head: str | None) -> tuple[str, 
 
 
 def _surface_pathspecs() -> list[str]:
-    return [surface.rstrip("/") for surface in AUTHORITY_SURFACES] + [
+    """Match every surface case-insensitively; keep exclusions byte-exact.
+
+    Git pathspecs are case-sensitive by default, so `agents.md` or
+    `PIPELINE/json.py` would otherwise touch "no authority surface" while a
+    case-insensitive checkout resolves them onto AGENTS.md and pipeline/.
+    `icase` is merged into an entry's existing magic (a second `:(...)`
+    prefix would be read as part of the pattern). Exclusions stay exact, so
+    a case variant of an observational module fails closed as authority.
+    """
+
+    specs: list[str] = []
+    for surface in AUTHORITY_SURFACES:
+        surface = surface.rstrip("/")
+        if surface.startswith(":("):
+            magic, _, pattern = surface[2:].partition(")")
+            specs.append(f":(icase,{magic}){pattern}")
+        else:
+            specs.append(f":(icase){surface}")
+    return specs + [
         f":(exclude){module}" for module in sorted(OBSERVATIONAL_MODULES)
     ]
 
 
-def authority_commits(root: Path, base: str, head: str) -> dict[str, tuple[str, ...]]:
-    """Map each range commit touching an authority surface to those paths."""
+def _caseless(name: str) -> str:
+    """Canonical caseless form (Unicode D145): one name to a folding filesystem."""
 
-    marker = "__admission_commit__:"
+    return unicodedata.normalize(
+        "NFD", unicodedata.normalize("NFD", name).casefold()
+    )
+
+
+def _added_paths(root: Path, base: str, head: str) -> dict[str, set[str]]:
+    """Map each range commit to the paths it adds against any of its parents."""
+
+    return _range_paths(root, base, head, "--no-renames", "--diff-filter=A")
+
+
+def _range_paths(root: Path, base: str, head: str, *options: str) -> dict[str, set[str]]:
+    """Map each range commit to the paths its parent diffs list, per ``options``."""
+
     revisions = _git(root, "rev-list", f"{base}..{head}")
-    output = _git(
+    output = _git_bytes(
         root,
         "diff-tree",
         "--stdin",
         "--root",
         "-m",
         "-r",
-        f"--format={marker}%H",
+        "-z",
         "--name-only",
-        "--",
-        *_surface_pathspecs(),
-        input_data=revisions,
+        "--format=%x00%H",
+        *options,
+        input_data=revisions.encode("ascii"),
     )
-    commit_paths: dict[str, set[str]] = {}
-    current: str | None = None
-    paths: list[str] = []
-    for line in output.splitlines():
-        stripped = line.strip()
-        if not stripped:
+    # With -z every commit header is an empty field, then the commit ID, then
+    # one newline before the first path. A path is never empty, so no file
+    # name can forge a header. Commits that list no path print no header.
+    fields = output.split(b"\0")
+    listed: dict[str, set[str]] = {}
+    commit: str | None = None
+    index = 0
+    while index < len(fields):
+        item = fields[index]
+        index += 1
+        if not item:
+            if index == len(fields):
+                break
+            commit = fields[index].decode("ascii", "replace")
+            if not pair.SHA_RE.fullmatch(commit):
+                raise AdmissionError("unexpected git diff-tree header")
+            index += 1
+            if index < len(fields) and fields[index].startswith(b"\n"):
+                fields[index] = fields[index][1:]
             continue
-        if stripped.startswith(marker):
-            if current is not None and paths:
-                commit_paths.setdefault(current, set()).update(paths)
-            current = stripped[len(marker):]
-            paths = []
-            continue
-        paths.append(stripped)
-    if current is not None and paths:
-        commit_paths.setdefault(current, set()).update(paths)
+        if commit is None:
+            raise AdmissionError("unexpected git diff-tree output")
+        listed.setdefault(commit, set()).add(item.decode("utf-8", "surrogateescape"))
+    return listed
+
+
+def _case_collisions(root: Path, base: str, head: str) -> list[str]:
+    """Refuse paths that a case-insensitive checkout cannot keep apart.
+
+    Windows and macOS resolve names case-insensitively (APFS also ignores
+    Unicode normalization). A tree holding both `AGENTS.md` and `agents.md`,
+    or `pipeline/` and `PIPELINE/json.py`, checks out with one spelling
+    overwriting or joining the other, beneath every exact-path check. So in
+    each range commit, every added path and each of its directories must be
+    the only spelling of its caseless name in that commit's tree, checked per
+    parent diff like every other rule here. A name whose caseless form is
+    ASCII must itself be ASCII: `AGENTſ.md` serves only to alias `AGENTS.md`.
+    A collision inherited unchanged from the base is not this range's.
+    """
+
+    problems: list[str] = []
+    for commit, paths in _added_paths(root, base, head).items():
+        listing = _git_bytes(root, "ls-tree", "-r", "-z", "--full-tree", "--name-only", commit)
+        spellings: dict[str, set[str]] = {}
+        for raw in listing.split(b"\0"):
+            if not raw:
+                continue
+            parts = raw.decode("utf-8", "surrogateescape").split("/")
+            for depth in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:depth])
+                spellings.setdefault(_caseless(prefix), set()).add(prefix)
+        for path in sorted(paths):
+            parts = path.split("/")
+            twins: list[str] = []
+            for depth in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:depth])
+                twins = sorted(spellings.get(_caseless(prefix), set()) - {prefix})
+                if twins:
+                    break
+            if twins:
+                problems.append(
+                    f"{commit}: {_shown(path)} and {', '.join(map(_shown, twins))} "
+                    "are one name on case-insensitive checkouts"
+                )
+            elif any(not part.isascii() and _caseless(part).isascii() for part in parts):
+                problems.append(
+                    f"{commit}: {_shown(path)} spells an ASCII name with other characters, "
+                    "which case-insensitive checkouts resolve onto that name"
+                )
+    return sorted(problems)
+
+
+def authority_commits(root: Path, base: str, head: str) -> dict[str, tuple[str, ...]]:
+    """Map each range commit touching an authority surface to those paths.
+
+    NUL-separated output: a line-based reader would take a root-level surface
+    named like its commit marker (``__admission_commit__:x.py``) for a header.
+    """
+
     return {
         commit: tuple(sorted(paths))
-        for commit, paths in commit_paths.items()
+        for commit, paths in _range_paths(
+            root, base, head, "--", *_surface_pathspecs()
+        ).items()
     }
 
 
@@ -285,16 +557,12 @@ def _known_kinds_at(root: Path, head: str) -> frozenset[str]:
     return kinds
 
 
-def _validate_current_envelope(
-    root: Path,
-    raw: bytes,
-    path: str,
-    kinds: frozenset[str],
-) -> None:
-    envelope = mailbox_writer.validate_event_envelope_bytes(
-        root, raw, path, kinds=kinds
-    )
-    problem = mailbox_writer.new_write_envelope_problem(
+def _validate_current_envelope(raw: bytes, path: str, kinds: frozenset[str]) -> None:
+    try:
+        envelope = protocol_mailbox.validate_event_envelope_bytes(raw, path, kinds=kinds)
+    except protocol_mailbox.EnvelopeError as exc:
+        raise pair.CompactPairError(str(exc)) from exc
+    problem = protocol_mailbox.new_write_envelope_problem(
         envelope.group("kind"),
         envelope.group("sender"),
         envelope.group("recipient"),
@@ -303,9 +571,18 @@ def _validate_current_envelope(
         raise pair.CompactPairError(problem)
 
 
+def _reject_report(outcome: Outcome, path: str, reason: str) -> None:
+    """A report that cannot be validated never admits; a canonical one blocks."""
+
+    outcome.skipped_reports.append((path, reason))
+    if pair.REPORT_RE.fullmatch(path):
+        outcome.invalid_reports.append((path, reason))
+
+
 def _introduction_commit(root: Path, head: str, path: str) -> str:
     commit = _git(
-        root, "log", "--full-history", "--diff-filter=A", "--format=%H", "-1", head, "--", path
+        root, "--literal-pathspecs", "log", "--full-history", "--diff-filter=A", "--format=%H",
+        "-1", head, "--", path,
     ).strip()
     if len(commit) != 40:
         raise AdmissionError(f"cannot resolve introduction commit for {path}")
@@ -313,16 +590,14 @@ def _introduction_commit(root: Path, head: str, path: str) -> str:
 
 
 def _reviewed_commits(root: Path, request: pair.VerifyRequest) -> frozenset[str]:
-    try:
-        output = _git(
-            root,
-            "rev-list",
-            f"{request.reviewed_base}..{request.reviewed_head}",
-        )
-    except AdmissionError:
-        # A report about another repository resolves nowhere here and simply
-        # covers nothing; it is not an error for this repository's gate.
-        return frozenset()
+    # Request binding already resolved both ends, so a Git failure here is an
+    # environment error. Treating it as an empty range would let a FAIL stop
+    # blocking; the AdmissionError ends the evaluation instead.
+    output = _git(
+        root,
+        "rev-list",
+        f"{request.reviewed_base}..{request.reviewed_head}",
+    )
     return frozenset(line.strip() for line in output.splitlines() if line.strip())
 
 
@@ -403,7 +678,8 @@ def _inherited_clean_merge_commits(
 def evaluate(root: Path, base: str, head: str) -> Outcome:
     outcome = Outcome(base=base, head=head)
     touched_events, outcome.artifact_mutations = _artifact_changes(root, base, head)
-    if outcome.artifact_mutations:
+    outcome.case_collisions = _case_collisions(root, base, head)
+    if outcome.artifact_mutations or outcome.case_collisions:
         return outcome
     outcome.authority_commits = authority_commits(root, base, head)
     if not outcome.authority_commits:
@@ -411,53 +687,67 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
 
     kinds = _known_kinds_at(root, head)
     parsed: dict[str, tuple[pair.VerificationReport, pair.VerifyRequest]] = {}
+    introductions: dict[str, str] = {}
     carried_from_base: set[str] = set()
     for path in (item for item in touched_events if item.endswith(_REPORT_SUFFIX)):
         introduction = _introduction_commit(root, head, path)
-        try:
-            raw = _git(root, "show", f"{head}:{path}").encode("utf-8")
-        except AdmissionError:
+        raw = _blob_at(root, head, path)
+        if raw is None:
             # Retiring history is allowed, but trusted-base verdicts still
             # govern until a valid superseding report exists.
-            try:
-                raw = _git(root, "show", f"{base}:{path}").encode("utf-8")
-            except AdmissionError:
+            raw = _blob_at(root, base, path)
+            if raw is None:
                 outcome.skipped_reports.append(
                     (path, "absent at integration base and candidate head")
                 )
                 continue
             carried_from_base.add(path)
         else:
-            if raw != _git(root, "show", f"{introduction}:{path}").encode("utf-8"):
+            if raw != _blob_at(root, introduction, path):
                 raise AdmissionError(f"immutable review artifact changed: {path}")
         try:
-            _validate_current_envelope(root, raw, path, kinds)
+            _validate_current_envelope(raw, path, kinds)
             report = pair.parse_verification_report_committed_bytes(root, path, raw)
-        except (mailbox_writer.MailboxWriterError, pair.CompactPairError) as exc:
-            outcome.skipped_reports.append((path, f"unparseable: {exc}"))
+        except pair.CompactPairError as exc:
+            _reject_report(outcome, path, f"unparseable: {exc}")
             continue
         # Trusted PR admission deliberately keeps the checkout at the base and
         # reads the fetched candidate by explicit SHA. Supersession ancestry
         # must use that same candidate history, not the checkout's literal HEAD.
+        # Structure only here: whether a verdict exists, blocks, or can be
+        # superseded must not change when a model is later retired (D5).
         violations = pair.validate_published_report(
-            root, report, introduction, history_head=head
+            root, report, introduction, history_head=head, current_admission=False
         )
         if violations:
-            outcome.skipped_reports.append((path, "; ".join(violations)))
+            _reject_report(outcome, path, "; ".join(violations))
             continue
         try:
-            request = pair.request_for_report(root, report)
+            request = pair.request_for_report(root, report, current_admission=False)
         except pair.CompactPairError as exc:
-            outcome.skipped_reports.append((path, f"request binding invalid: {exc}"))
+            _reject_report(outcome, path, f"request binding invalid: {exc}")
             continue
         parsed[path] = report, request
+        introductions[path] = introduction
 
+    # Only an admitting verdict must also pass today's model admission, both
+    # to admit and to retire another verdict through Supersedes: a model the
+    # reviewer list does not admit must not override an admitted reviewer's
+    # FAIL. A FAIL's own Supersedes edge counts by structure, since it can only
+    # block more. check_coordination stays structural, so retiring a model
+    # never revives a historical FAIL on the integration branch.
+    not_current: dict[str, list[str]] = {
+        path: pair.validate_published_report(
+            root, report, introductions[path], history_head=head, current_admission=True
+        )
+        for path, (report, _request) in parsed.items()
+        if report.verdict in pair.ADMITTING_VERDICTS
+    }
     superseded = {
         report.supersedes
-        for report, _request in parsed.values()
-        if report.supersedes
+        for path, (report, _request) in parsed.items()
+        if report.supersedes and not not_current.get(path)
     }
-    introductions = {path: _introduction_commit(root, head, path) for path in parsed}
     reports_by_ref = {
         (path, introductions[path]): item for path, item in parsed.items()
     }
@@ -470,16 +760,21 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
             outcome.skipped_reports.append(
                 (path, f"verdict {report.verdict} does not admit")
             )
-            if (
-                report.verdict == "FAIL"
-                and report.reviewer_member in protocol_mailbox.FORMAL_REVIEWERS
-            ):
+            # The parser refuses any publisher outside the formal reviewers
+            # (protocol_mailbox.formal_review_route_problem), so every parsed
+            # FAIL is a formal reviewer's.
+            if report.verdict == "FAIL":
                 failed_commits = _coverage_commits(
                     root, report, request, reports_by_ref
                 )
                 failed_commits &= outcome.authority_commits.keys()
                 if failed_commits or path in carried_from_base:
                     outcome.blocking_failures.append((path, frozenset(failed_commits)))
+            continue
+        if not_current[path]:
+            outcome.skipped_reports.append(
+                (path, "not currently admitted: " + "; ".join(not_current[path]))
+            )
             continue
         if request.risk_class != pair.HIGH_RISK_CONTROL:
             outcome.skipped_reports.append(
@@ -529,6 +824,16 @@ def render(outcome: Outcome, *, verbose: bool = False) -> str:
         lines.extend(f"  immutable artifact changed: {item}" for item in outcome.artifact_mutations)
         lines.append("  RESULT: BLOCKED — published formal artifacts are append-only")
         lines.append("  remedy: retain original artifacts and publish a valid Supersedes report")
+    if outcome.case_collisions:
+        lines.extend(f"  colliding path added: {item}" for item in outcome.case_collisions)
+        lines.append(
+            "  RESULT: BLOCKED — the range adds a path that case-insensitive "
+            "checkouts cannot keep apart from another spelling"
+        )
+        lines.append(
+            "  remedy: rewrite the range so no commit adds a second spelling of an existing name"
+        )
+    if outcome.artifact_mutations or outcome.case_collisions:
         return "\n".join(lines)
     if not outcome.authority_commits:
         lines.append(
@@ -544,18 +849,19 @@ def render(outcome: Outcome, *, verbose: bool = False) -> str:
             f"  admissible report: {coverage.path} "
             f"[{coverage.verdict}, {coverage.risk_class}]"
         )
+    invalid = set(outcome.invalid_reports)
+    skipped = [item for item in outcome.skipped_reports if item not in invalid]
     if verbose:
-        for path, reason in outcome.skipped_reports:
+        for path, reason in skipped:
             lines.append(f"  non-admitting report: {path} — {reason}")
-    elif outcome.skipped_reports:
+    elif skipped:
         lines.append(
-            f"  non-admitting reports: {len(outcome.skipped_reports)} "
-            "(use --verbose for paths)"
+            f"  non-admitting reports: {len(skipped)} (use --verbose for paths)"
         )
-        for reason, count in Counter(
-            reason for _path, reason in outcome.skipped_reports
-        ).most_common():
+        for reason, count in Counter(reason for _path, reason in skipped).most_common():
             lines.append(f"    {count} x {reason}")
+    for path, reason in outcome.invalid_reports:
+        lines.append(f"  invalid formal report: {path} — {reason}")
     for path, commits in outcome.blocking_failures:
         lines.append(
             f"  active FAIL: {path} [{len(commits)} authority commit(s) in range]"
@@ -566,18 +872,28 @@ def render(outcome: Outcome, *, verbose: bool = False) -> str:
             "by declared review evidence (runtime reviewer identity is externally attested)"
         )
         return "\n".join(lines)
-    lines.append("  RESULT: BLOCKED — active FAIL or uncovered authority-surface commit")
+    lines.append(
+        "  RESULT: BLOCKED — active FAIL, invalid formal report, "
+        "or uncovered authority-surface commit"
+    )
     for commit, paths in sorted(outcome.uncovered.items()):
-        lines.append(f"    {commit[:12]} touches {', '.join(paths)}")
+        lines.append(f"    {commit[:12]} touches {', '.join(map(_shown, paths))}")
     lines.append(
         "  remedy: explicitly supersede active FAILs and obtain a committed "
         f"GO/NITS {pair.HIGH_RISK_CONTROL} review for uncovered commits"
     )
+    if outcome.invalid_reports:
+        lines.append(
+            "  remedy: rewrite the unmerged range without each invalid report, "
+            "then republish it with bin/pipeline review accept"
+        )
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="bin/pipeline check admission", description=__doc__
+    )
     parser.add_argument("--root", type=Path, default=Path(_REPO_ROOT))
     parser.add_argument(
         "--base",
@@ -601,6 +917,12 @@ def main(argv: list[str] | None = None) -> int:
         outcome = evaluate(root, base, head)
     except AdmissionError as exc:
         print(f"ADMISSION GATE — environment error: {exc}", file=sys.stderr)
+        return 2
+    except subprocess.TimeoutExpired as exc:
+        print(f"ADMISSION GATE — environment error: git timed out: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"ADMISSION GATE — environment error: cannot run Git: {exc}", file=sys.stderr)
         return 2
     print(render(outcome, verbose=args.verbose))
     return 0 if outcome.admitted else 1

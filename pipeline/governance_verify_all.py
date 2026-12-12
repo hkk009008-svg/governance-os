@@ -8,9 +8,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-for item in (str(ROOT), str(ROOT / "pipeline")):
-    if item not in sys.path:
-        sys.path.insert(0, item)
+# Only pipeline/ goes on sys.path: with the checkout root there, a root-level
+# module named like a pipeline/ or standard-library module would replace it.
+_PIPELINE_DIR = str(ROOT / "pipeline")
+if _PIPELINE_DIR not in sys.path:
+    sys.path.insert(0, _PIPELINE_DIR)
 
 def _project_smoke() -> int:
     failures: list[str] = []
@@ -83,10 +85,16 @@ def main(argv: list[str] | None = None) -> int:
     # Full check has fixed options, not ad-hoc pytest options or injected plugins.
     environment.pop("PYTEST_ADDOPTS", None)
     environment.pop("PYTEST_PLUGINS", None)
+    # Nor inherited import paths: a PYTHONPATH sitecustomize runs after the
+    # removals above and can restore them, and a PYTHONPATH `pytest` replaces
+    # pytest itself. -P (Python 3.11+) likewise keeps the working directory,
+    # the checkout root, off sys.path, so a root-level pytest.py cannot.
+    environment.pop("PYTHONPATH", None)
+    environment.pop("PYTHONSTARTUP", None)
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     environment["PIPELINE_REQUIRE_EXECUTED_TEST"] = "1"
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q"],
+        [sys.executable, "-P", "-m", "pytest", "-q"],
         cwd=ROOT,
         env=environment,
         check=False,

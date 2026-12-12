@@ -1,7 +1,7 @@
 """Shared fixtures for the governance-OS unit suite.
 
 Importability (flat ``import <pipeline-module>``) comes from
-``[tool.pytest.ini_options] pythonpath = [".", "pipeline"]`` in pyproject.toml,
+``[tool.pytest.ini_options] pythonpath = ["pipeline"]`` in pyproject.toml,
 so test modules import directly without sys.path shims.
 Flat form is the one convention for pipeline/ modules — see
 tests/unit/test_import_identity.py.
@@ -36,8 +36,10 @@ def git_ceiling_protects_enclosing_repository(
 
     basetemp = str(tmp_path_factory.getbasetemp().resolve())
     existing = os.environ.get("GIT_CEILING_DIRECTORIES")
+    # Git splits this list on the platform path separator (";" on Windows,
+    # where every absolute path already contains a ":").
     os.environ["GIT_CEILING_DIRECTORIES"] = (
-        f"{basetemp}:{existing}" if existing else basetemp
+        f"{basetemp}{os.pathsep}{existing}" if existing else basetemp
     )
     # Tests that fake review state must never seed the real checkout's
     # dashboard cache; cache tests opt back in explicitly.

@@ -1,11 +1,16 @@
 # Trusted authority-surface admission is isolated from candidate CI so no
 # skipped pull_request job can share the required pull_request_target context.
-# This workflow loads from the default branch and never executes candidate code.
+# This workflow, the gate code it runs, and the range base all come from the
+# default branch, whatever branch a pull request targets, and it never
+# executes candidate code. A base change arrives as `edited`, so retargeting a
+# pull request re-runs the gate instead of keeping a verdict computed against
+# another base.
 
 name: Trusted admission
 
 on:
   pull_request_target:
+    types: [opened, synchronize, reopened, edited]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
@@ -20,10 +25,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout trusted base gate
+      - name: Checkout trusted gate at the default branch
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           path: trusted
           fetch-depth: 0
           persist-credentials: false
@@ -43,18 +48,17 @@ jobs:
 
       - name: Run trusted admission gate against candidate objects
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          BASE_SHA=$(git -C trusted rev-parse HEAD)
           case "$BASE_SHA:$HEAD_SHA" in
             *[!0-9a-f:]*|'')
-              echo "pull-request SHAs must be lowercase hexadecimal" >&2
+              echo "range SHAs must be lowercase hexadecimal" >&2
               exit 2
               ;;
           esac
           test "${#BASE_SHA}" -eq 40
           test "${#HEAD_SHA}" -eq 40
-          test "$(git -C trusted rev-parse HEAD)" = "$BASE_SHA"
           test "$(git -C candidate rev-parse HEAD)" = "$HEAD_SHA"
           git -C trusted fetch --no-tags --no-write-fetch-head "$GITHUB_WORKSPACE/candidate/.git" "$HEAD_SHA"
           python trusted/pipeline/ci_admission_gate.py --root trusted --base "$BASE_SHA" --head "$HEAD_SHA"
