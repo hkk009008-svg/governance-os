@@ -7,8 +7,9 @@ provider from a terminal or runs one app as another app's child; native
 subagents are helpers of their parent app with no separate identity.
 
 Executable code and current Git state outrank prose. The policy seams are
-`pipeline/codex_protocol_model.py`, `pipeline/compact_pair_loop.py`,
-`pipeline/ci_admission_gate.py`, and `pipeline/team*.py`.
+`pipeline/codex_protocol_model.py`, `pipeline/protocol_mailbox.py`,
+`pipeline/compact_pair_loop.py`, `pipeline/ci_admission_gate.py`, and
+`pipeline/team*.py`.
 
 ## Start
 
@@ -49,10 +50,9 @@ authority-surface commit states its rationale in the commit body.
 `author` owns the candidate and remediation, and a non-author Codex or Claude
 `reviewer` owns one GO, NITS, or FAIL verdict for the exact committed range.
 High-risk controls need a different model family and abuse-class analysis.
-AGY may author, test, and challenge, but not issue the verdict. Publish only
-`verify-request` and `verification-report`, with `review publish` and
-`review accept` (the fixed writer behind `bin/pipeline mail send`), into
-`coordination/mailbox/sent/`: artifacts are append-only and a verdict is
+AGY may author, test, and challenge, but not issue the verdict. Publish the
+request and report with `review publish` and `review accept` (or `mail send`)
+into `coordination/mailbox/sent/`: they are append-only and a verdict is
 retired only by a valid `Supersedes` report.
 
 ## Effects

@@ -1,5 +1,11 @@
 # Harness analysis and improvement plan (2026-09-15)
 
+> Status (2026-12-11): historical record. Phases 1 to 5 landed (see Git
+> history). Measurements below describe `9d8d956`, not today. Since then the
+> harness gained Windows hosts ([docs/windows.md](../windows.md)), a CI job
+> per platform, and structural admission (`DECISIONS.md` D5, D8). The
+> orientation budget is still 15,500 bytes. Phase 6 remains unopened.
+
 Scope: the whole repository at `9d8d956` (main). Question asked: what limits
 the three-app harness, what causes friction, what can be removed for better
 context management and efficiency, and what can be added for persistent

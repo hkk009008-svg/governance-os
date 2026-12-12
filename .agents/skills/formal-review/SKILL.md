@@ -13,9 +13,11 @@ Read the bound request from its committed path. Inspect the actual diff,
 reproduce material evidence, and attack the request's abuse classes when the
 risk is high. Do not edit the reviewed range.
 
-Publish exactly one GO, NITS, or FAIL with `bin/pipeline mail send`. Bind the
-request path and commit, the actual reviewer model, findings, and executed
-evidence. High-risk reports use `Abuse Class Assessment: bound-to-request`.
+Check out the request commit and publish exactly one GO, NITS, or FAIL with
+`bin/pipeline review accept`, which binds the request path and commit and
+commits the report directly after it. Give the actual reviewer model,
+findings, and executed evidence; high-risk reports carry
+`Abuse Class Assessment: bound-to-request`.
 
 A verdict grants no push, merge, release, spend, destructive, or live-data
 authority.
