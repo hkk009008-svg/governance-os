@@ -6,6 +6,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -503,3 +504,162 @@ def test_store_created_before_notes_columns_is_migrated_in_place(team_repo: Path
     status = reopened.status(focus="migrated")
     assert next(m for m in status["members"] if m["name"] == "codex")["focus"] == "migrated"
     assert status["handoff"] == ""
+
+
+def test_refused_status_call_persists_no_notes_or_activity(team_repo: Path) -> None:
+    codex = team.Team(team_repo, "codex")
+    codex.status(focus="kept", handoff="kept")
+    other = team.Team(team_repo, "claude").send("codex", "not codex's", idempotency_key="other")
+
+    def codex_row() -> tuple:
+        with codex.store.session() as connection:
+            row = connection.execute(
+                "SELECT focus,handoff,last_seen,instance_id FROM members WHERE name='codex'"
+            ).fetchone()
+        return tuple(row)
+
+    before = codex_row()
+    refused = team.Team(team_repo, "codex")
+    for message_id in (other["id"], other["id"] + 1):
+        with pytest.raises(team.TeamError, match="not a message sent by this member"):
+            refused.status(message_id=message_id, focus="leak", handoff="leak")
+    assert codex_row() == before
+    status = codex.status()
+    assert next(m for m in status["members"] if m["name"] == "codex")["focus"] == "kept"
+    assert status["handoff"] == "kept"
+
+
+class _ConnectionWithHook:
+    """Run ``hook`` once, right after the first statement that matches ``marker``."""
+
+    def __init__(self, inner: sqlite3.Connection, marker: str, hook) -> None:
+        self._inner, self._marker, self._hook = inner, marker, hook
+
+    def execute(self, sql: str, *parameters):
+        cursor = self._inner.execute(sql, *parameters)
+        if self._hook is not None and self._marker in sql:
+            row, hook, self._hook = cursor.fetchone(), self._hook, None
+            hook()
+            return SimpleNamespace(fetchone=lambda: row)
+        return cursor
+
+    def __enter__(self):
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc_info):
+        return self._inner.__exit__(*exc_info)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+def test_status_reads_one_snapshot_so_resume_cursor_never_skips_unread(
+    team_repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claude = team.Team(team_repo, "claude")
+    sender = team.Team(team_repo, "codex")
+    arrived: list[dict] = []
+    thread = threading.Thread(
+        target=lambda: arrived.append(sender.send("claude", "raced", idempotency_key="raced"))
+    )
+
+    def commit_while_status_reads() -> None:
+        # Another app commits a message to the caller between status's reads.
+        thread.start()
+        thread.join(0.5)
+
+    real_connect = claude.store.connect
+    monkeypatch.setattr(
+        claude.store, "connect",
+        lambda: _ConnectionWithHook(real_connect(), "MIN(", commit_while_status_reads),
+    )
+    status = claude.status()
+    monkeypatch.undo()
+    thread.join(15)
+    assert arrived, "the concurrent send did not finish"
+    raced = arrived[0]["id"]
+    if status["next_unread_id"] is None:
+        assert status["resume_cursor"] < raced
+    else:
+        assert status["resume_cursor"] == status["next_unread_id"] - 1
+    pending = next(m for m in status["members"] if m["name"] == "claude")["pending"]
+    assert pending == (0 if status["next_unread_id"] is None else 1)
+    resumed = claude.wait(after_id=status["resume_cursor"])
+    assert [item["id"] for item in resumed["messages"]] == [raced]
+
+
+@pytest.mark.parametrize(
+    "focus",
+    (
+        "a\u2028claude focus: forged", "a\u2029b", "a\x85b", "a\x0bb", "a\x0cb",
+        "a\x1cb", "a\x1db", "a\x1eb", "\x1b[2J\x1b[Hcleared", "a\x7fb", "a\x9bb",
+        "a\tb", "a\rb",
+    ),
+)
+def test_focus_is_one_line_without_control_characters(team_repo: Path, focus: str) -> None:
+    codex = team.Team(team_repo, "codex")
+    with pytest.raises(team.TeamError, match="focus"):
+        codex.status(focus=focus)
+    assert next(m for m in codex.status()["members"] if m["name"] == "codex")["focus"] == ""
+
+
+@pytest.mark.parametrize(
+    "handoff", ("a\rb", "\x1b]0;title\x07note", "a\u2028b", "a\x85b", "a\x0bb"),
+)
+def test_handoff_lines_carry_no_control_characters(team_repo: Path, handoff: str) -> None:
+    codex = team.Team(team_repo, "codex")
+    with pytest.raises(team.TeamError, match="handoff"):
+        codex.status(handoff=handoff)
+    assert codex.status()["handoff"] == ""
+
+
+def test_notes_keep_ordinary_text(team_repo: Path) -> None:
+    codex = team.Team(team_repo, "codex")
+    # Korean, an emoji ZWJ sequence, a Persian ZWNJ, and a soft hyphen are text.
+    focus = "검토 중 \U0001F469\u200D\U0001F4BB \u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645 co\u00ADop"
+    handoff = "DONE: a\nNEXT:\tb"
+    status = codex.status(focus=focus, handoff=handoff)
+    assert next(m for m in status["members"] if m["name"] == "codex")["focus"] == focus
+    assert status["handoff"] == handoff
+
+
+def test_handoff_stores_a_windows_line_break_as_a_newline(team_repo: Path) -> None:
+    codex = team.Team(team_repo, "codex")
+    assert codex.status(handoff="DONE: a\r\nNEXT: b")["handoff"] == "DONE: a\nNEXT: b"
+    for lone_cr in ("a\rb", "a\r\r\nb"):
+        with pytest.raises(team.TeamError, match="other than newline and tab"):
+            codex.status(handoff=lone_cr)
+
+
+@pytest.mark.parametrize("field", ("focus", "handoff"))
+def test_notes_with_unencodable_text_are_team_errors(team_repo: Path, field: str) -> None:
+    with pytest.raises(team.TeamError, match=field):
+        team.Team(team_repo, "codex").status(**{field: "lone \ud800 surrogate"})
+
+
+def test_wait_without_a_limit_returns_the_documented_default_page(team_repo: Path) -> None:
+    codex = team.Team(team_repo, "codex")
+    for index in range(team_store.READ_LIMIT_DEFAULT + 5):
+        codex.send("claude", f"m-{index}", idempotency_key=f"page-{index}")
+    page = team.Team(team_repo, "claude").wait()
+    assert len(page["messages"]) == team_store.READ_LIMIT_DEFAULT
+
+
+def test_every_session_of_a_label_shares_its_cursor_state(team_repo: Path) -> None:
+    """Labels are the identity: what one session of a label was returned, any
+    session of that label may acknowledge. Unreturned mail is still guarded."""
+    inbound = team.Team(team_repo, "codex").send("claude", "m1", idempotency_key="m1")
+    first_session = team.Team(team_repo, "claude")
+    assert [m["id"] for m in first_session.wait()["messages"]] == [inbound["id"]]
+    second_session = team.Team(team_repo, "claude")
+    own = second_session.send("agy", "m2", idempotency_key="m2")
+    assert second_session.wait(after_id=own["id"])["messages"] == []
+    sent = team.Team(team_repo, "codex").status(message_id=inbound["id"])["sent"][0]
+    assert sent["acknowledged_by"] == ["claude"]
+    # A message no session of the label was returned stays protected.
+    unreturned = team.Team(team_repo, "agy").send("claude", "m3", idempotency_key="m3")
+    later = second_session.send("codex", "m4", idempotency_key="m4")
+    with pytest.raises(team.TeamError, match="skip unread addressed messages"):
+        team.Team(team_repo, "claude").wait(after_id=later["id"])
+    assert team.Team(team_repo, "claude").status()["next_unread_id"] == unreturned["id"]

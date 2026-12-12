@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 import team
 import team_mcp
@@ -419,15 +422,12 @@ def test_oversized_request_tail_cannot_execute_as_a_second_request(
                 },
             },
         }
-        assert codex.process.stdin is not None
-        codex.process.stdin.write(
-            "x" * (team_mcp._MAX_LINE_BYTES + 1)
-            + json.dumps(malicious, separators=(",", ":"))
-            + "\n"
+        codex.write_raw(
+            b"x" * (team_mcp._MAX_LINE_BYTES + 1)
+            + json.dumps(malicious, separators=(",", ":")).encode("utf-8")
+            + b"\n"
         )
-        codex.process.stdin.flush()
-        assert codex.process.stdout is not None
-        rejected = json.loads(codex.process.stdout.readline())
+        rejected = codex.read_message()
         assert rejected["error"]["message"] == "request line too large"
 
         # The server remains usable, but the JSON tail above was discarded.
@@ -435,3 +435,178 @@ def test_oversized_request_tail_cannot_execute_as_a_second_request(
         assert team.Team(team_repo, "claude").wait()["messages"] == []
     finally:
         codex.close()
+
+
+def _assert_alive(app: McpProcess) -> None:
+    assert app.request("ping") == {}
+
+
+def test_deeply_nested_input_is_a_json_rpc_error_and_server_survives(
+    team_repo: Path,
+) -> None:
+    codex = McpProcess(team_repo, "codex")
+    try:
+        # Past every interpreter's decoder depth: a parse error, never a crash.
+        codex.write_raw(b"[" * 200_000 + b"\n")
+        rejected = codex.read_message()
+        assert rejected["id"] is None and rejected["error"]["code"] == -32700
+        _assert_alive(codex)
+        # An id that parses but nests deeper than the encoder allows must not
+        # be echoed back: JSON-RPC/MCP ids are strings or integers.
+        depth = 16_000
+        codex.write_raw(
+            b'{"jsonrpc":"2.0","method":"ping","id":'
+            + b"[" * depth + b"]" * depth + b"}\n"
+        )
+        rejected = codex.read_message()
+        assert rejected["id"] is None
+        assert rejected["error"]["code"] in (-32700, -32600)
+        _assert_alive(codex)
+    finally:
+        codex.close()
+
+
+@pytest.mark.parametrize(
+    "request_id", (None, True, 1.5, [1], {"id": 1}, float("inf")),
+    ids=("null", "bool", "fraction", "array", "object", "infinity"),
+)
+def test_request_ids_must_be_strings_or_integers(team_repo: Path, request_id) -> None:
+    codex = McpProcess(team_repo, "codex")
+    try:
+        rejected = codex.exchange({"jsonrpc": "2.0", "id": request_id, "method": "ping"})
+        assert rejected == {
+            "jsonrpc": "2.0", "id": None,
+            "error": {"code": -32600, "message": "invalid JSON-RPC request id"},
+        }
+        assert codex.exchange({"jsonrpc": "2.0", "id": "text-id", "method": "ping"}) == {
+            "jsonrpc": "2.0", "id": "text-id", "result": {},
+        }
+    finally:
+        codex.close()
+
+
+@pytest.mark.parametrize(
+    "line", (b'[{"jsonrpc":"2.0","id":1,"method":"ping"}]', b"[]", b"1", b'"ping"', b"null"),
+    ids=("batch", "empty-batch", "number", "string", "null"),
+)
+def test_valid_json_that_is_not_one_request_object_is_an_invalid_request(
+    team_repo: Path, line: bytes,
+) -> None:
+    codex = McpProcess(team_repo, "codex")
+    try:
+        codex.write_raw(line + b"\n")
+        rejected = codex.read_message()
+        assert rejected["id"] is None and rejected["error"]["code"] == -32600
+        _assert_alive(codex)
+    finally:
+        codex.close()
+
+
+def test_ping_is_answered_in_every_lifecycle_state(team_repo: Path) -> None:
+    app = McpProcess(team_repo, "codex", initialize=False)
+    try:
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        assert app.exchange(ping)["result"] == {}
+        assert app.exchange({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[
+            "error"
+        ]["code"] == -32002
+        initialized = app.exchange({
+            "jsonrpc": "2.0", "id": 3, "method": "initialize",
+            "params": {
+                "protocolVersion": team.MCP_PROTOCOL_VERSION, "capabilities": {},
+                "clientInfo": {"name": "pytest", "version": "1"},
+            },
+        })
+        assert initialized["result"]["protocolVersion"] == team.MCP_PROTOCOL_VERSION
+        assert app.exchange({**ping, "id": 4})["result"] == {}
+        app.notify("notifications/initialized", {})
+        assert app.exchange({**ping, "id": 5})["result"] == {}
+        # A notification never gets a response, ping included.
+        app.notify("ping")
+        assert app.exchange({**ping, "id": 6})["id"] == 6
+    finally:
+        app.close()
+
+
+@pytest.mark.parametrize(
+    "params",
+    (
+        {"name": "nope", "arguments": {}},
+        {"name": ["team_status"], "arguments": {}},
+        {"name": {"team_status": 1}, "arguments": {}},
+        {"arguments": {}},
+        [],
+    ),
+    ids=("unknown", "array-name", "object-name", "missing-name", "array-params"),
+)
+def test_unknown_tool_or_malformed_call_params_are_invalid_params(
+    team_repo: Path, params,
+) -> None:
+    codex = McpProcess(team_repo, "codex")
+    try:
+        rejected = codex.exchange(
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params}
+        )
+        assert rejected["id"] == 7 and rejected["error"]["code"] == -32602
+        _assert_alive(codex)
+    finally:
+        codex.close()
+
+
+def test_frames_are_ascii_json_lines_ending_in_one_line_feed(team_repo: Path) -> None:
+    codex = McpProcess(team_repo, "codex")
+    try:
+        codex._write({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "team_send", "arguments": {
+                "recipient": "claude", "body": "수신 확인 \u2028 🙂",
+                "idempotency_key": "frame-bytes",
+            }},
+        })
+        frame = codex.read_frame()
+        assert frame.endswith(b"}\n") and frame.count(b"\n") == 1 and b"\r" not in frame
+        assert frame.decode("ascii")
+        assert json.loads(frame)["result"]["structuredContent"]["body"] == "수신 확인 \u2028 🙂"
+    finally:
+        codex.close()
+
+
+def test_tool_schemas_state_the_limits_the_server_enforces(team_repo: Path) -> None:
+    tools = {tool["name"]: tool for tool in team_mcp.tool_definitions("codex")}
+    status, send, wait = (tools[name] for name in ("team_status", "team_send", "team_wait"))
+    for schema, limit in (
+        (status["inputSchema"]["properties"]["focus"], team.MAX_FOCUS_BYTES),
+        (status["inputSchema"]["properties"]["handoff"], team.MAX_HANDOFF_BYTES),
+        (send["inputSchema"]["properties"]["body"], team.MAX_BODY_BYTES),
+    ):
+        # Characters never outnumber UTF-8 bytes, so this bound is never stricter
+        # than the server; the description must name the unit the server counts.
+        assert schema["maxLength"] == limit
+        assert f"{limit} UTF-8 bytes" in schema["description"]
+    assert f"sent_limit up to {team.MAX_STATUS_SENT}" in status["description"]
+    assert f"{team.STATUS_SENT_DEFAULT} by default" in status["description"]
+    assert f"up to {team.MAX_WAIT_SECONDS:g} seconds" in wait["description"]
+    assert wait["inputSchema"]["properties"]["limit"]["default"] == team_store.READ_LIMIT_DEFAULT
+    # Cursor state is per member label, and the description says so.
+    assert "any session of the label" in wait["description"]
+
+    key = send["inputSchema"]["properties"]["idempotency_key"]
+    assert key["maxLength"] == team.MAX_IDEMPOTENCY_KEY_BYTES
+    codex = team.Team(team_repo, "codex")
+    for candidate in ("a" * team.MAX_IDEMPOTENCY_KEY_BYTES, "a" * (team.MAX_IDEMPOTENCY_KEY_BYTES + 1),
+                      "-leading", "ok.key:1_2-3", "space key", "trailing\n"):
+        schema_accepts = (
+            re.fullmatch(key["pattern"], candidate) is not None
+            and len(candidate) <= key["maxLength"]
+        )
+        try:
+            codex.send("claude", "body", idempotency_key=candidate)
+            server_accepts = True
+        except team.TeamError:
+            server_accepts = False
+        assert schema_accepts == server_accepts, candidate
+
+    oversized = "가" * (team.MAX_FOCUS_BYTES // 3 + 1)
+    assert len(oversized) <= status["inputSchema"]["properties"]["focus"]["maxLength"]
+    with pytest.raises(team.TeamError, match=f"{team.MAX_FOCUS_BYTES} UTF-8 bytes"):
+        codex.status(focus=oversized)

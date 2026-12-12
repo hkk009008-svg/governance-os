@@ -45,7 +45,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         server = McpServer(member)
         if args.command == "call":
-            arguments = json.load(sys.stdin.buffer) if args.stdin else {}
+            try:
+                raw = sys.stdin.buffer.read() if args.stdin else b"{}"
+                # A Windows PowerShell pipe can start with two byte order marks.
+                while raw.startswith(b"\xef\xbb\xbf"):
+                    raw = raw[3:]
+                arguments = json.loads(raw)
+            except RecursionError:
+                raise ValueError("tool arguments nest too deeply") from None
             result = server.call_tool(args.tool, arguments)
             if result["isError"]:
                 print(result["content"][0]["text"], file=sys.stderr)

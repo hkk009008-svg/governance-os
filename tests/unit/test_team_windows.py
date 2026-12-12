@@ -127,7 +127,94 @@ def test_validate_owned_checks_kind_reparse_owner_and_private(tmp_path, monkeypa
         with pytest.raises(ValueError, match="owned by the current Windows user"):
             team_windows.validate_owned(file, stat.S_ISREG)
 
+
+
+def test_validate_owned_private_is_the_posix_integrity_rule(tmp_path):
+    """Like POSIX ``mode & 0o022``: other principals may read, never modify."""
+    import stat
+
     icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+    directory = tmp_path / "cache"
+    team_windows.secure_directory(directory)
+    file = directory / "tool.json"
+    file.write_text("{}", encoding="utf-8")
+
+    # The shape a real tool cache has: an inherited read grant to a sandbox group.
+    subprocess.run([icacls, directory, "/grant", "*S-1-1-0:(OI)(CI)(RX)"],
+                   check=True, capture_output=True)
     subprocess.run([icacls, file, "/grant", "*S-1-1-0:(R)"], check=True, capture_output=True)
-    with pytest.raises(ValueError, match="another Windows principal"):
+    team_windows.validate_owned(directory, stat.S_ISDIR, private=True)
+    team_windows.validate_owned(file, stat.S_ISREG, private=True)
+
+    subprocess.run([icacls, file, "/grant", "*S-1-1-0:(M)"], check=True, capture_output=True)
+    with pytest.raises(ValueError, match="write access to another Windows principal"):
         team_windows.validate_owned(file, stat.S_ISREG, private=True)
+    # Inherit-only grants reach every file created later, so they count too.
+    subprocess.run([icacls, directory, "/grant", "*S-1-1-0:(OI)(CI)(IO)(M)"],
+                   check=True, capture_output=True)
+    with pytest.raises(ValueError, match="write access to another Windows principal"):
+        team_windows.validate_owned(directory, stat.S_ISDIR, private=True)
+    # The mailbox rule stays strict: no foreign grant of any kind.
+    with pytest.raises(ValueError, match="another Windows principal"):
+        team_windows.validate_private(directory)
+
+
+@pytest.mark.parametrize("right", (0x00010000, 0x00040000, 0x00080000, 0x00000040, 0x40000000))
+def test_validate_owned_private_refuses_each_foreign_modify_right(tmp_path, monkeypatch, right):
+    import stat
+
+    user, _ = team_windows._current_user()
+    monkeypatch.setattr(team_windows, "_security", lambda *_a, **_k: (
+        user, [(0, 0x001F01FF, user), (0, 0x00120089 | right, "S-1-5-32-545")],
+    ))
+    with pytest.raises(ValueError, match="write access"):
+        team_windows.validate_owned(tmp_path, stat.S_ISDIR, private=True)
+
+
+def test_elevated_process_creates_no_mailbox(tmp_path, monkeypatch):
+    local = tmp_path / "Local"
+    team_windows.secure_directory(local)
+    monkeypatch.setattr(team_windows, "_known_folder", lambda _: local)
+    monkeypatch.setattr(team_windows, "_elevation_type", lambda: 2)
+    with pytest.raises(ValueError, match="elevated .*Run as administrator"):
+        team_windows.user_store_root()
+    assert list(local.iterdir()) == []
+    # Read-only inspection creates nothing and stays available.
+    assert team_windows.user_store_root(create=False) == local / "PipelineDesktopTeam"
+    # Type 1 is a token without a split (UAC off, or a standard user): allowed.
+    monkeypatch.setattr(team_windows, "_elevation_type", lambda: 1)
+    assert team_windows.user_store_root().is_dir()
+
+
+def test_this_test_process_reports_a_token_elevation_type():
+    assert team_windows._elevation_type() in (1, 2, 3)
+
+
+def _fake_git_installation(root: Path, machine: str = "mingw64") -> Path:
+    for relative in ("Git/cmd/git.exe", f"Git/{machine}/bin/git.exe"):
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_bytes(b"MZ")
+    return root
+
+
+def test_repository_git_checks_the_executable_the_launcher_runs(tmp_path, monkeypatch):
+    programs = _fake_git_installation(tmp_path / "Program Files")
+    monkeypatch.setattr(team_windows, "_known_folder", lambda _: programs)
+    weak = programs / "Git" / "mingw64" / "bin" / "git.exe"
+
+    def security(path, owner_only=False):
+        grants = [(0, 0x001F01FF, team_windows._SYSTEM), (0, 0x001200A9, "S-1-5-32-545")]
+        if Path(path) == weak:
+            grants.append((0, 0x001301BF, "S-1-5-32-545"))  # Users: modify
+        return team_windows._ADMINS, grants
+
+    monkeypatch.setattr(team_windows, "_security", security)
+    with pytest.raises(
+        ValueError, match=r"real system Git for Windows .*mingw64.*git\.exe: .*writable by another principal"
+    ):
+        team_windows.repository_git()
+    weak = programs / "elsewhere"
+    assert team_windows.repository_git() == str(programs / "Git" / "cmd" / "git.exe")
+    (programs / "Git" / "mingw64" / "bin" / "git.exe").unlink()
+    with pytest.raises(ValueError, match="real system Git for Windows"):
+        team_windows.repository_git()

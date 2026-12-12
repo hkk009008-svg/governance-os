@@ -316,21 +316,51 @@ def test_status_refuses_sqlite_sidecars_owned_by_another_user(
 
     monkeypatch.setattr(Path, "lstat", lstat_with_foreign_sidecar)
 
-    observed = status_team_store._secure_existing_store(store)
+    observed = status.collect_team_transport(repo)
 
-    assert observed == (
+    assert observed["state"] == "unavailable"
+    assert observed["detail"] == (
         f"team store {suffix[1:]} sidecar is not owned by the current user"
     )
 
 
-def test_status_refuses_a_store_bound_to_another_repository(repo: Path, tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name == "nt", reason="POSIX lstat can see an unlinked sidecar")
+@pytest.mark.parametrize("suffix", ("-wal", "-shm"))
+def test_status_and_transport_agree_an_unlinked_sidecar_is_a_safe_close_race(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
+) -> None:
+    member = team.Team(repo, "codex")
+    member.send("claude", "still readable", idempotency_key="close-race")
+    sidecar = Path(f"{_store(repo)}{suffix}")
+    sidecar.write_bytes(b"")
+    sidecar.chmod(0o600)
+    real_lstat = Path.lstat
+
+    def lstat_during_unlink(path: Path):
+        observed = real_lstat(path)
+        if path == sidecar:
+            return SimpleNamespace(
+                st_mode=observed.st_mode, st_uid=observed.st_uid, st_nlink=0,
+            )
+        return observed
+
+    monkeypatch.setattr(Path, "lstat", lstat_during_unlink)
+
+    assert team_store._validate_store_path(member.common_dir, member.store_path)
+    observed = status.collect_team_transport(repo)
+    assert observed["state"] == "ready", observed
+    assert observed["pending"]["claude"] == 1
+
+
+def test_status_refuses_a_store_bound_to_another_repository(repo_factory) -> None:
+    repo, other = repo_factory(), repo_factory("other")
     team.Team(repo, "codex")
     store = _store(repo)
     connection = sqlite3.connect(store)
     try:
         connection.execute(
             "UPDATE metadata SET value=? WHERE key='git_common_dir'",
-            (str(tmp_path / "another-repository/.git"),),
+            (os.path.normcase(str((other / ".git").resolve())),),
         )
         connection.commit()
     finally:
@@ -340,3 +370,7 @@ def test_status_refuses_a_store_bound_to_another_repository(repo: Path, tmp_path
 
     assert observed["state"] == "unavailable"
     assert "repository identity is missing or mismatched" in observed["detail"]
+    assert str(store) in observed["detail"]
+    with pytest.raises(team.TeamError) as refused:
+        team.Team(repo, "codex")
+    assert str(refused.value) == observed["detail"]

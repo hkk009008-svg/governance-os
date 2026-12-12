@@ -109,3 +109,26 @@ def test_three_way_communication_between_agy_claude_and_codex(team_repo):
         (claude_reply["id"], "claude", agy_to_claude["id"]),
         (codex_reply["id"], "codex", broadcast["id"]),
     ]
+
+
+def test_shell_call_refuses_pathological_arguments_with_a_clean_exit(team_repo):
+    script = str(Path(team.__file__).with_name("cli.py"))
+    completed = subprocess.run(
+        [sys.executable, script, "team", "call", "--member", "codex", "team_status", "--stdin"],
+        cwd=team_repo, input=b"[" * 200_000, capture_output=True, timeout=60, check=False,
+    )
+    assert completed.returncode == 2, completed.stderr
+    assert completed.stderr.startswith(b"bin/pipeline team: ")
+    assert b"Traceback" not in completed.stderr
+
+
+def test_shell_call_arguments_may_follow_byte_order_marks(team_repo):
+    """Windows PowerShell 5.1 can start a native pipe with two UTF-8 marks."""
+    script = str(Path(team.__file__).with_name("cli.py"))
+    completed = subprocess.run(
+        [sys.executable, script, "team", "call", "--member", "codex", "team_status", "--stdin"],
+        cwd=team_repo, input=b"\xef\xbb\xbf" * 2 + b"{}", capture_output=True, timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)["member"] == "codex"

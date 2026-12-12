@@ -20,10 +20,13 @@ MEMBERS = ("codex", "claude", "agy")
 RECIPIENTS = (*MEMBERS, "all")
 MAX_BODY_BYTES = 16_384
 MAX_IDEMPOTENCY_KEY_BYTES = 128
+# Unanchored; ASCII only, so its character bound is also the byte bound.
+IDEMPOTENCY_KEY_PATTERN = f"[A-Za-z0-9][A-Za-z0-9._:-]{{0,{MAX_IDEMPOTENCY_KEY_BYTES - 1}}}"
 # MCP clients include JavaScript runtimes, so cursor and reply identifiers must
 # remain exact JSON integers as well as valid SQLite INTEGER values.
 MAX_MESSAGE_ID = (1 << 53) - 1
 MAX_WAIT_SECONDS = 30.0
+READ_LIMIT_DEFAULT = 50
 MAX_READ_LIMIT = 100
 # Semantics that never change per call live in the tool descriptions and the
 # initialize instructions, not in every payload.
@@ -48,6 +51,46 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def bounded_int(value: object, label: str, low: int, high: int) -> int:
+    """Return ``value`` if it is an int (not a bool) from ``low`` to ``high``."""
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise TeamError(f"{label} must be an integer from {low} to {high}")
+    return value
+
+
+# Addressed to the member and not yet acknowledged by it; parameters are the
+# member name three times.
+UNREAD_SQL = (
+    "FROM messages m WHERE m.sender!=? AND (m.recipient=? OR m.recipient='all') "
+    "AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.member=?)"
+)
+
+
+def unread_state(connection: sqlite3.Connection, members=MEMBERS) -> dict[str, dict]:
+    """Return each member's pending count, first unread id, and resume cursor.
+
+    ``resume_cursor`` is the ``after_id`` that makes ``team_wait`` return
+    exactly the member's unacknowledged messages. The log high-water mark is
+    read first: ids only grow and acknowledgements only accumulate, so even
+    outside one read transaction a message committed between the two reads
+    lies above the cursor instead of being skipped.
+    """
+    high_water = connection.execute(
+        "SELECT COALESCE(MAX(id),0) FROM messages"
+    ).fetchone()[0]
+    state = {}
+    for member in members:
+        pending, first = connection.execute(
+            f"SELECT count(*), MIN(m.id) {UNREAD_SQL}", (member, member, member)
+        ).fetchone()
+        state[member] = {
+            "pending": pending,
+            "next_unread_id": first,
+            "resume_cursor": high_water if first is None else first - 1,
+        }
+    return state
+
+
 def _repository_identity(repo_root: Path) -> tuple[Path, Path]:
     root = repo_root.resolve()
     environment = {
@@ -58,14 +101,26 @@ def _repository_identity(repo_root: Path) -> tuple[Path, Path]:
         "--no-replace-objects", "-C", str(root), "rev-parse",
         "--show-toplevel", "--path-format=absolute", "--git-common-dir",
     ]
+    # Bytes, decoded here: in text mode a decoding error inside subprocess's
+    # Windows reader thread leaves the stream None instead of raising.
     completed = subprocess.run(
         command,
-        env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-        encoding="utf-8", timeout=10, check=False,
+        env=environment, stdin=subprocess.DEVNULL, capture_output=True,
+        timeout=10, check=False,
     )
-    lines = completed.stdout.splitlines()
-    if completed.returncode != 0 or len(lines) != 2:
-        raise TeamError("repo-root must identify one Git worktree")
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", "replace")
+        raise TeamError(f"repo-root must identify one Git worktree: {_first_line(detail)}")
+    try:
+        lines = completed.stdout.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise TeamError("repo-root must identify one Git worktree: Git printed a path that is not UTF-8") from exc
+    if len(lines) != 2:
+        # Git older than 2.31 echoes the unknown --path-format option instead.
+        raise TeamError(
+            "repo-root must identify one Git worktree: git rev-parse printed "
+            f"{len(lines)} lines, not 2 (Git 2.31 or newer is required)"
+        )
     top, common = Path(lines[0]).resolve(), Path(lines[1]).resolve()
     if top != root or not common.is_dir():
         raise TeamError("repo-root must be the exact Git worktree root")
@@ -74,10 +129,25 @@ def _repository_identity(repo_root: Path) -> tuple[Path, Path]:
         return top, common
     common_info = common.lstat()
     if common_info.st_uid != os.geteuid():
-        raise TeamError("Git common directory must be owned by the current user")
+        raise TeamError("Git common directory is not owned by the current user")
     if stat.S_IMODE(common_info.st_mode) & 0o022:
-        raise TeamError("Git common directory must not be group/world writable")
+        raise TeamError("Git common directory is group/world writable")
     return top, common
+
+
+def _printable(text: str) -> str:
+    """Text from outside this process, made safe for a one-line error message."""
+    return "".join(char if char.isprintable() else "?" for char in text[:1024])
+
+
+def _first_line(text: str) -> str:
+    line = next((item.strip() for item in text.splitlines() if item.strip()), "")
+    return _printable(line) or "git rev-parse failed"
+
+
+def repository_common_dir(repo_root: Path | str) -> Path:
+    """Return the validated Git common directory of an exact worktree root."""
+    return _repository_identity(Path(repo_root))[1]
 
 
 def mailbox_path(common_dir: Path) -> Path:
@@ -93,7 +163,7 @@ def mailbox_path(common_dir: Path) -> Path:
     return common_dir / "pipeline-team" / "messages.sqlite3"
 
 
-def _secure_store(common_dir: Path) -> Path:
+def _secure_store(common_dir: Path) -> tuple[Path, tuple[int, int]]:
     store = mailbox_path(common_dir)
     directory = store.parent
     if os.name == "nt":
@@ -107,8 +177,7 @@ def _secure_store(common_dir: Path) -> Path:
         pass
     else:
         os.close(descriptor)
-    _validate_store_path(common_dir, store)
-    return store
+    return store, _validate_store_path(common_dir, store)
 
 
 def _secure_posix_directory(directory: Path) -> None:
@@ -186,46 +255,88 @@ def _validate_store_path(common_dir: Path, store: Path) -> tuple[int, int]:
     if directory.parent.resolve() != common_dir or (
         not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
     ):
-        raise TeamError("team store directory must be a real repository directory")
-    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
-        raise TeamError("team store directory must be owner-only")
+        raise TeamError("team store directory is not a real repository directory")
+    if info.st_uid != os.geteuid():
+        raise TeamError("team store directory is not owned by the current user")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise TeamError("team store directory is group/world accessible")
 
     info = store.lstat()
-    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-        raise TeamError("team store must be one regular file")
-    if info.st_uid != os.geteuid():
-        raise TeamError("team store must be owned by the current user")
-    if info.st_nlink != 1:
-        raise TeamError("team store must have one filesystem name")
-    if stat.S_IMODE(info.st_mode) & 0o077:
-        raise TeamError("team store must not be group/world accessible")
-
+    _check_posix_file(info, "team store", links=(1,))
     for suffix in ("-wal", "-shm"):
-        sidecar = Path(f"{store}{suffix}")
         try:
-            sidecar_info = sidecar.lstat()
+            sidecar_info = Path(f"{store}{suffix}").lstat()
         except FileNotFoundError:
             continue
-        if (
-            not stat.S_ISREG(sidecar_info.st_mode)
-            or stat.S_ISLNK(sidecar_info.st_mode)
-            or sidecar_info.st_uid != os.geteuid()
-            # SQLite removes WAL/SHM files when the final connection closes.
-            # On Darwin, lstat can race that unlink and return a snapshot with
-            # zero links. The file is already unreachable and therefore safe;
-            # two or more links still indicate a real hard-link violation.
-            or sidecar_info.st_nlink > 1
-            or stat.S_IMODE(sidecar_info.st_mode) & 0o077
-        ):
-            raise TeamError(f"team store {suffix[1:]} sidecar must be owner-only")
+        # SQLite removes WAL/SHM files when the final connection closes. lstat
+        # can race that unlink (seen on Darwin; Linux can too) and report zero
+        # links. Such a file is already unreachable and therefore safe; two or
+        # more links still mean a real hard-link violation.
+        _check_posix_file(sidecar_info, f"team store {suffix[1:]} sidecar", links=(0, 1))
     return info.st_dev, info.st_ino
+
+
+def _check_posix_file(info: os.stat_result, label: str, *, links: tuple[int, ...]) -> None:
+    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise TeamError(f"{label} is not one regular file")
+    if info.st_uid != os.geteuid():
+        raise TeamError(f"{label} is not owned by the current user")
+    if info.st_nlink not in links:
+        raise TeamError(f"{label} does not have exactly one filesystem name")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise TeamError(f"{label} is group/world accessible")
+
+
+def inspect_store(common_dir: Path) -> tuple[Path, str | None]:
+    """Locate and check the store for ``common_dir`` without creating anything.
+
+    Returns the store path and ``None`` when it exists and passes every check
+    ``Store`` applies before opening it, ``"absent"`` when it does not exist
+    yet, or the refusal ``Store`` would raise.
+    """
+    store = mailbox_path(common_dir)
+    try:
+        _validate_store_path(common_dir, store)
+    except FileNotFoundError:
+        return store, "absent"
+    except (OSError, ValueError) as exc:  # TeamError is a ValueError
+        return store, str(exc)
+    return store, None
+
+
+def repository_binding(recorded: object, common_dir: Path, store: Path) -> str:
+    """Compare the repository a store records with the one opening it.
+
+    Returns ``"match"``, or on POSIX ``"moved"`` when the recorded path is gone
+    or is the same directory under another name: the store lives inside the Git
+    common directory, so a moved repository carries it along. Any other
+    mismatch (a copied ``.git`` whose original still exists, or a Windows store
+    key that is not this repository's) raises ``TeamError``.
+    """
+    current = os.path.normcase(str(common_dir))
+    if recorded == current:
+        return "match"
+    if os.name != "nt" and isinstance(recorded, str) and os.path.isabs(recorded):
+        try:
+            if os.path.samefile(recorded, common_dir):
+                return "moved"
+        except (FileNotFoundError, NotADirectoryError):
+            return "moved"
+        except OSError:
+            pass
+    recorded_text = _printable(recorded) if isinstance(recorded, str) else "no repository"
+    raise TeamError(
+        "team store repository identity is missing or mismatched: "
+        f"{_printable(str(store))} records {recorded_text}, not {_printable(current)}; "
+        "move this repository back to the recorded path, or rename "
+        f"{_printable(str(store.parent))} aside to start an empty mailbox"
+    )
 
 
 class Store:
     def __init__(self, repo_root: Path | str) -> None:
         self.repo_root, self.common_dir = _repository_identity(Path(repo_root))
-        self.path = _secure_store(self.common_dir)
-        self._file_identity = _validate_store_path(self.common_dir, self.path)
+        self.path, self._file_identity = _secure_store(self.common_dir)
         self._initialize()
 
     def connect(self) -> sqlite3.Connection:
@@ -289,6 +400,8 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS messages_recipient_id ON messages(recipient,id);
                 CREATE INDEX IF NOT EXISTS messages_sender_id ON messages(sender,id);
+                CREATE INDEX IF NOT EXISTS messages_reply_to ON messages(reply_to)
+                    WHERE reply_to IS NOT NULL;
                 CREATE TRIGGER IF NOT EXISTS messages_json_safe_id
                 AFTER INSERT ON messages
                 WHEN NEW.id > {MAX_MESSAGE_ID}
@@ -324,8 +437,11 @@ class Store:
             row = connection.execute(
                 "SELECT value FROM metadata WHERE key='git_common_dir'"
             ).fetchone()
-            if row is None or row["value"] != identity:
-                raise TeamError("team store belongs to a different repository")
+            recorded = row["value"] if row is not None else None
+            if repository_binding(recorded, self.common_dir, self.path) == "moved":
+                connection.execute(
+                    "UPDATE metadata SET value=? WHERE key='git_common_dir'", (identity,)
+                )
             high_water = connection.execute(
                 "SELECT COALESCE(MAX(id),0) FROM messages"
             ).fetchone()[0]
@@ -344,25 +460,29 @@ class Store:
     ) -> None:
         """Record activity; a note passed as None is left as it was."""
         with self.session() as connection:
-            connection.execute(
-                """INSERT INTO members(name,instance_id,capabilities,last_seen,focus,handoff)
-                VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
-                instance_id=excluded.instance_id, capabilities=excluded.capabilities,
-                last_seen=excluded.last_seen,
-                focus=COALESCE(?, members.focus), handoff=COALESCE(?, members.handoff)""",
-                (
-                    member, instance_id, json.dumps(CAPABILITIES[member]), now(),
-                    focus or "", handoff or "", focus, handoff,
-                ),
-            )
+            self.record_activity(connection, member, instance_id, focus=focus, handoff=handoff)
+
+    @staticmethod
+    def record_activity(
+        connection: sqlite3.Connection, member: str, instance_id: str, *,
+        focus: str | None = None, handoff: str | None = None,
+    ) -> None:
+        """Upsert one member's activity row inside the caller's transaction."""
+        connection.execute(
+            """INSERT INTO members(name,instance_id,capabilities,last_seen,focus,handoff)
+            VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET
+            instance_id=excluded.instance_id, capabilities=excluded.capabilities,
+            last_seen=excluded.last_seen,
+            focus=COALESCE(?, members.focus), handoff=COALESCE(?, members.handoff)""",
+            (
+                member, instance_id, json.dumps(CAPABILITIES[member]), now(),
+                focus or "", handoff or "", focus, handoff,
+            ),
+        )
 
     @staticmethod
     def message_view(connection: sqlite3.Connection, message_id: int) -> dict:
-        if (
-            isinstance(message_id, bool) or not isinstance(message_id, int)
-            or not 1 <= message_id <= MAX_MESSAGE_ID
-        ):
-            raise TeamError("message id is outside the portable transport range")
+        bounded_int(message_id, "message id", 1, MAX_MESSAGE_ID)
         row = connection.execute(
             "SELECT id,idempotency_key,sender,recipient,body,reply_to,created_at "
             "FROM messages WHERE id=?", (message_id,),

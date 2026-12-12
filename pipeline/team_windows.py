@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-import os
 import stat
 import sys
 from ctypes import wintypes
@@ -73,6 +72,25 @@ def _current_user() -> tuple[str, bool]:
         _require(get_info(token, 20, ctypes.byref(elevated), ctypes.sizeof(elevated),
                           ctypes.byref(size)))  # TokenElevation
         return sid, bool(elevated.value)
+    finally:
+        _api("kernel32", "CloseHandle", wintypes.BOOL, _P)(token)
+
+
+@cache
+def _elevation_type() -> int:
+    """TokenElevationType: 1 no split token, 2 UAC-elevated full token, 3 limited token."""
+    token = _P()
+    process = _api("kernel32", "GetCurrentProcess", _P)()
+    _require(_api("advapi32", "OpenProcessToken", wintypes.BOOL, _P, _DWORD, _PP)(
+        process, 0x0008, ctypes.byref(token)  # TOKEN_QUERY
+    ))
+    get_info = _api("advapi32", "GetTokenInformation", wintypes.BOOL,
+                    _P, ctypes.c_int, _P, _DWORD, ctypes.POINTER(_DWORD))
+    try:
+        value, size = _DWORD(), _DWORD()
+        _require(get_info(token, 18, ctypes.byref(value), ctypes.sizeof(value),
+                          ctypes.byref(size)))  # TokenElevationType
+        return value.value
     finally:
         _api("kernel32", "CloseHandle", wintypes.BOOL, _P)(token)
 
@@ -207,16 +225,20 @@ def validate_repository_owner(common_dir: Path) -> None:
 
 
 def validate_owned(path: Path, kind, *, private: bool = False):
-    """Require a non-reparse path of ``kind`` owned by the current Windows user."""
+    """Require a non-reparse path of ``kind`` owned by the current Windows user.
+
+    ``private`` is the integrity rule of the POSIX ``mode & 0o022`` check: no other
+    principal may modify, delete, or re-permission the path, while reading stays
+    allowed. Inherit-only grants count, because new children receive them.
+    """
     path = Path(path)
     info = path.lstat()
     if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or not kind(info.st_mode):
         raise ValueError(f"{path} is not an owned trusted path")
-    if private:
-        validate_private(path)
-    else:
-        owner, _ = _security(path, owner_only=True)
-        _assert_user_owner(owner)
+    owner, grants = _security(path, owner_only=not private)
+    trusted = {_assert_user_owner(owner), _ADMINS, _SYSTEM, _OWNER_RIGHTS}
+    if any(mask & _WRITE_RIGHTS and sid not in trusted for _, mask, sid in grants):
+        raise ValueError(f"{path} grants write access to another Windows principal")
     return info
 
 
@@ -235,7 +257,18 @@ def secure_directory(path: Path) -> None:
 
 
 def user_store_root(*, create: bool = True) -> Path:
-    """Return the current user's private transport root; optionally create it."""
+    """Return the current user's private transport root; optionally create it.
+
+    A UAC-elevated process may not create or write the store: what it creates is
+    owned by Administrators, which this user's normal sessions then refuse.
+    """
+    if create and _elevation_type() == 2:
+        raise ValueError(
+            "the desktop team mailbox cannot be opened from an elevated (Run as "
+            "administrator) Windows process: files it creates would belong to "
+            "Administrators and lock out this user's normal sessions; run it without "
+            "elevation"
+        )
     local = _known_folder(_LOCAL_APP_DATA)
     validate_private(local, known_folder=True)
     root = local / "PipelineDesktopTeam"
@@ -253,14 +286,31 @@ def user_store_root(*, create: bool = True) -> Path:
 
 
 def repository_git() -> str:
-    """The system Git for Windows installation, independent of PATH and the checkout."""
+    """The system Git for Windows installation, independent of PATH and the checkout.
+
+    ``Git/cmd/git.exe`` is a launcher that runs the architecture's ``bin/git.exe``,
+    so both executables and their directories must be unwritable by other users.
+    """
     base = _known_folder(_PROGRAM_FILES)
-    executable = base / "Git" / "cmd" / "git.exe"
+    git = base / "Git"
+    executable = git / "cmd" / "git.exe"
     privileged = {_ADMINS, _SYSTEM, _INSTALLER}
-    for part in (base, base / "Git", executable.parent, executable):
+    invalid = f"Pipeline requires a real system Git for Windows installation under {git}"
+    # x64, ARM64, and 32-bit installations; Git's checked directory admits no other.
+    machine = next((
+        git / name for name in ("mingw64", "clangarm64", "mingw32")
+        if (git / name / "bin" / "git.exe").exists()
+    ), None)
+    if machine is None:
+        raise ValueError(invalid)
+    real = machine / "bin" / "git.exe"
+    for part in (base, git, executable.parent, executable, machine, real.parent, real):
         info = part.lstat()
-        expect_kind = stat.S_ISREG if part == executable else stat.S_ISDIR
+        expect_kind = stat.S_ISREG if part in (executable, real) else stat.S_ISDIR
         if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or not expect_kind(info.st_mode):
-            raise ValueError("team transport requires a real system Git for Windows installation")
-        _assert_system_path(part, privileged, _WRITE_RIGHTS)
+            raise ValueError(f"{invalid}: {part} is a link or of the wrong kind")
+        try:
+            _assert_system_path(part, privileged, _WRITE_RIGHTS)
+        except ValueError as exc:
+            raise ValueError(f"{invalid}: {part}: {exc}") from exc
     return str(executable)

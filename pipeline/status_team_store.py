@@ -9,90 +9,11 @@ import sqlite3
 import stat
 import tempfile
 from pathlib import Path
-from typing import Optional
 
-import git_runner
 import team_store
 
 
-TEAM_MEMBERS = ("codex", "claude", "agy")
-
-
-def _common_directory(repo_root: Path) -> Path:
-    if os.name == "nt":
-        return team_store._repository_identity(repo_root)[1]
-    result = git_runner.run_git(
-        repo_root,
-        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        mode="dashboard",
-        text=True,
-        timeout=5,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or "git rev-parse failed")
-    common = Path(result.stdout.strip())
-    if not common.is_absolute():
-        common = repo_root / common
-    common = common.resolve()
-    common_info = common.lstat()
-    if common_info.st_uid != os.geteuid():
-        raise RuntimeError("Git common directory is not owned by the current user")
-    if stat.S_IMODE(common_info.st_mode) & 0o022:
-        raise RuntimeError("Git common directory is group/world writable")
-    return common
-
-
-def _secure_existing_store(store: Path) -> Optional[str]:
-    """Return an error for unsafe state, ``None`` for a safe existing store."""
-
-    if os.name == "nt":
-        try:
-            team_store._validate_windows_store(store)
-        except FileNotFoundError:
-            return "absent"
-        except (OSError, ValueError) as exc:
-            return str(exc)
-        return None
-    try:
-        directory_info = store.parent.lstat()
-    except FileNotFoundError:
-        return "absent"
-    if not stat.S_ISDIR(directory_info.st_mode) or stat.S_ISLNK(directory_info.st_mode):
-        return "team store directory is not a real directory"
-    if directory_info.st_uid != os.geteuid():
-        return "team store directory is not owned by the current user"
-    if stat.S_IMODE(directory_info.st_mode) & 0o077:
-        return "team store directory is group/world accessible"
-    try:
-        store_info = store.lstat()
-    except FileNotFoundError:
-        return "absent"
-    if not stat.S_ISREG(store_info.st_mode) or stat.S_ISLNK(store_info.st_mode):
-        return "team store is not one regular file"
-    if store_info.st_uid != os.geteuid():
-        return "team store is not owned by the current user"
-    if store_info.st_nlink != 1:
-        return "team store does not have exactly one filesystem name"
-    if stat.S_IMODE(store_info.st_mode) & 0o077:
-        return "team store is group/world accessible"
-    for suffix in ("-wal", "-shm"):
-        sidecar = Path(f"{store}{suffix}")
-        try:
-            sidecar_info = sidecar.lstat()
-        except FileNotFoundError:
-            continue
-        label = f"team store {suffix[1:]} sidecar"
-        if not stat.S_ISREG(sidecar_info.st_mode) or stat.S_ISLNK(
-            sidecar_info.st_mode
-        ):
-            return f"{label} is not one regular file"
-        if sidecar_info.st_uid != os.geteuid():
-            return f"{label} is not owned by the current user"
-        if sidecar_info.st_nlink != 1:
-            return f"{label} does not have exactly one filesystem name"
-        if stat.S_IMODE(sidecar_info.st_mode) & 0o077:
-            return f"{label} is group/world accessible"
-    return None
+TEAM_MEMBERS = team_store.MEMBERS
 
 
 def _query(store: Path, *, immutable: bool) -> dict:
@@ -123,26 +44,15 @@ def _query(store: Path, *, immutable: bool) -> dict:
                 + " FROM members ORDER BY name"
             )
         }
-        high_water = connection.execute(
-            "SELECT COALESCE(MAX(id),0) AS n FROM messages"
-        ).fetchone()["n"]
-        pending: dict[str, int] = {}
-        resume: dict[str, dict] = {}
-        for member in TEAM_MEMBERS:
-            unread = connection.execute(
-                "SELECT count(*) AS n, MIN(m.id) AS first FROM messages m "
-                "WHERE m.sender!=? AND (m.recipient=? OR m.recipient='all') "
-                "AND NOT EXISTS (SELECT 1 FROM deliveries d "
-                "WHERE d.message_id=m.id AND d.member=?)",
-                (member, member, member),
-            ).fetchone()
-            pending[member] = unread["n"]
-            resume[member] = {
-                "next_unread_id": unread["first"],
-                "resume_cursor": (
-                    high_water if unread["first"] is None else unread["first"] - 1
-                ),
+        unread = team_store.unread_state(connection, TEAM_MEMBERS)
+        pending = {member: unread[member]["pending"] for member in TEAM_MEMBERS}
+        resume = {
+            member: {
+                "next_unread_id": unread[member]["next_unread_id"],
+                "resume_cursor": unread[member]["resume_cursor"],
             }
+            for member in TEAM_MEMBERS
+        }
         queued = connection.execute("SELECT count(*) AS n FROM messages").fetchone()["n"]
         acknowledgements = connection.execute(
             "SELECT count(*) AS n FROM deliveries"
@@ -227,12 +137,13 @@ def _query_live_snapshot(store: Path) -> dict:
 def collect_team_transport(repo_root: Path) -> dict:
     """Inspect existing transport state without creating or touching it."""
 
+    # The same identity and store checks the transport applies before it opens
+    # the store, without creating anything.
     try:
-        common = _common_directory(repo_root)
-        store = team_store.mailbox_path(common)
+        common = team_store.repository_common_dir(repo_root)
+        store, problem = team_store.inspect_store(common)
     except Exception as exc:
         return {"state": "unavailable", "detail": str(exc)}
-    problem = _secure_existing_store(store)
     if problem == "absent":
         return {
             "state": "absent",
@@ -252,15 +163,18 @@ def collect_team_transport(repo_root: Path) -> dict:
         return {"state": "unavailable", "store": str(store), "detail": problem}
     try:
         result = _query_live_snapshot(store)
-        identity = result.pop("identity")
-        if identity is None or Path(identity).resolve() != common:
-            raise ValueError("team store repository identity is missing or mismatched")
     except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
         return {
             "state": "unavailable",
             "store": str(store),
             "detail": f"existing team store is unreadable: {exc}",
         }
+    try:
+        # A moved POSIX repository reads as ready: the transport rebinds it on
+        # its next open, and this read-only observer never writes.
+        team_store.repository_binding(result.pop("identity"), common, store)
+    except ValueError as exc:
+        return {"state": "unavailable", "store": str(store), "detail": str(exc)}
     return {
         "state": "ready",
         "store": str(store),
