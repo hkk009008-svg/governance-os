@@ -4,6 +4,12 @@
 Team conversation lives in the local SQLite transport.  This module only
 checks retained formal request/report files, including supersession and visible
 historical failures. Exact-range integration admission is a separate check.
+
+Published artifacts are judged by time-independent structure
+(``current_admission=False``): retiring a model from the admission config
+does not turn its committed requests and reports into corrupt state, and a
+FAIL it published stays visible. Whether a verdict may admit today is the
+admission gate's question, not this one.
 """
 
 from __future__ import annotations
@@ -16,7 +22,6 @@ from pathlib import Path
 
 import compact_pair_loop
 import git_runner
-import protocol_mailbox
 
 
 @dataclass(frozen=True)
@@ -109,6 +114,15 @@ def _immutable_bytes(root: Path, path: str, commit: str) -> bytes:
     current = _git(root, "show", f"HEAD:{path}")
     introduced = _git(root, "show", f"{commit}:{path}")
     if worktree != current:
+        if worktree.replace(b"\r\n", b"\n") == current:
+            # Still a refusal: only the remedy differs (docs/windows.md).
+            raise RuntimeError(
+                "formal artifact differs from committed HEAD only by CRLF line "
+                "endings (a checkout older than .gitattributes, or an editor); "
+                "with no new artifact staged, refresh it from the checkout root with "
+                "git rm -r -q --cached coordination/mailbox/sent, then "
+                "git checkout HEAD -- coordination/mailbox/sent"
+            )
         raise RuntimeError("formal artifact differs from committed HEAD")
     if current != introduced:
         raise RuntimeError("formal artifact changed after publication")
@@ -156,7 +170,9 @@ def inspect_verify_review_state(
             continue
         try:
             _immutable_bytes(root, path, commit)
-            parsed = compact_pair_loop.parse_verify_request(root, path, commit)
+            parsed = compact_pair_loop.parse_verify_request(
+                root, path, commit, current_admission=False
+            )
         except (OSError, RuntimeError, UnicodeError, compact_pair_loop.CompactPairError) as exc:
             current = CurrentVerifyRequest(path, commit, assigned, False, str(exc))
             parsed_requests[(path, commit)] = (current, None)
@@ -184,7 +200,7 @@ def inspect_verify_review_state(
             _immutable_bytes(root, path, commit)
             report = compact_pair_loop.parse_verification_report(root, path)
             violations = compact_pair_loop.validate_published_report(
-                root, report, commit
+                root, report, commit, current_admission=False
             )
             if violations:
                 raise compact_pair_loop.CompactPairError("; ".join(violations))
@@ -257,8 +273,21 @@ def run(
     *,
     review_state: VerifyReviewState | None = None,
 ) -> list[CoordIssue]:
-    root = Path(coord_root).resolve().parent
-    state = review_state or inspect_verify_review_state(root)
+    coordination = Path(coord_root).resolve()
+    if review_state is None and (
+        coordination.name != "coordination" or not coordination.is_dir()
+    ):
+        # Inspecting the parent of some other directory finds no artifacts
+        # and would report a valid state that was never checked.
+        return [
+            CoordIssue(
+                str(coord_root),
+                "invalid_coordination_root",
+                "FATAL",
+                "not an existing coordination directory; pass the repository with --repo-root",
+            )
+        ]
+    state = review_state or inspect_verify_review_state(coordination.parent)
     issues: list[CoordIssue] = []
     if state.problem:
         issues.append(
@@ -304,13 +333,22 @@ def run(
 def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
-        description="Check current durable formal-review state."
+        prog="bin/pipeline check coordination",
+        description="Check current durable formal-review state.",
     )
-    parser.add_argument(
-        "--root", default=str(repo_root / "coordination"), help="coordination directory"
+    location = parser.add_mutually_exclusive_group()
+    location.add_argument(
+        "--repo-root", type=Path, help="repository to check (default: this checkout)"
+    )
+    location.add_argument(
+        "--root", type=Path, help="the repository's coordination directory (older form)"
     )
     arguments = parser.parse_args(argv)
-    issues = run(arguments.root)
+    if arguments.root is not None:
+        coordination = arguments.root
+    else:
+        coordination = (arguments.repo_root or repo_root) / "coordination"
+    issues = run(coordination)
     for issue in issues:
         print(f"{issue.severity}: {issue.path}: {issue.message}")
     fatals = sum(issue.severity == "FATAL" for issue in issues)

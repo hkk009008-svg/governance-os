@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import pytest
+
 import check_coordination as coordination
+import codex_protocol_model
 from formal_review_support import (
     add_report,
     add_request,
@@ -173,6 +176,21 @@ def test_modified_published_request_is_fatal(tmp_path) -> None:
     assert coordination.run(root / "coordination")[0].severity == "FATAL"
 
 
+def test_crlf_copy_of_a_published_request_is_fatal_and_names_the_refresh(tmp_path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    request_path, _ = add_request(root, base, head)
+    published = (root / request_path).read_bytes()
+    (root / request_path).write_bytes(published.replace(b"\n", b"\r\n"))
+    state = coordination.inspect_verify_review_state(root)
+    assert not state.pending[0].valid
+    problem = str(state.pending[0].problem)
+    assert "differs from committed HEAD only by CRLF" in problem
+    assert "git checkout HEAD -- coordination/mailbox/sent" in problem
+    assert coordination.run(root / "coordination")[0].severity == "FATAL"
+
+
 def test_uncommitted_request_is_visible_and_invalid(tmp_path) -> None:
     root = tmp_path / "repo"
     base = init_repo(root)
@@ -187,3 +205,77 @@ def test_uncommitted_request_is_visible_and_invalid(tmp_path) -> None:
     (root / path).write_text(text, encoding="utf-8")
     state = coordination.inspect_verify_review_state(root)
     assert state.pending[0].problem == "request is not committed"
+
+
+def _retire(monkeypatch, *models: str) -> None:
+    for name in ("CURRENT_AUTHOR_MODEL_IDS", "CURRENT_REVIEWER_MODEL_IDS"):
+        monkeypatch.setattr(
+            codex_protocol_model, name, getattr(codex_protocol_model, name) - set(models)
+        )
+
+
+def test_retiring_models_does_not_corrupt_published_state(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    request_path, request_commit = add_request(root, base, head)
+    add_report(root, request_path, request_commit)
+    _retire(monkeypatch, "gpt-5.6-sol", "claude-sonnet-5")
+    state = coordination.inspect_verify_review_state(root)
+    assert (state.pending, state.failed, state.problem) == ((), (), None)
+    assert coordination.run(root / "coordination") == []
+
+
+def test_a_fail_by_a_retired_reviewer_model_stays_visible(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    request_path, request_commit = add_request(root, base, head)
+    fail_path, _ = add_report(
+        root, request_path, request_commit, verdict="FAIL", reviewer_model="claude-sonnet-4-6"
+    )
+    _retire(monkeypatch, "claude-sonnet-4-6")
+    state = coordination.inspect_verify_review_state(root)
+    assert state.problem is None
+    assert [item.report_path for item in state.failed] == [fail_path]
+    assert [issue.kind for issue in coordination.run(root / "coordination")] == ["failed_review"]
+
+
+def test_cli_takes_the_repository_or_its_coordination_directory(tmp_path, capsys) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    add_request(root, base, head)
+    for argv in (["--repo-root", str(root)], ["--root", str(root / "coordination")]):
+        assert coordination.main(argv) == 0
+        assert "PASS: current formal state valid" in capsys.readouterr().out
+    (root / "coordination/mailbox/sent/unexpected.md").write_bytes(b"x\n")
+    assert coordination.main(["--repo-root", str(root)]) == 1
+    assert "unsupported current mailbox entry" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("wrong", ("repository", "missing", "file"))
+def test_a_root_that_is_not_a_coordination_directory_is_fatal(tmp_path, wrong, capsys) -> None:
+    root = tmp_path / "repo"
+    init_repo(root)
+    (root / "coordination/mailbox/sent/unexpected.md").write_bytes(b"x\n")
+    (tmp_path / "coordination").write_bytes(b"")
+    target = {
+        "repository": root,
+        "missing": root / "elsewhere/coordination",
+        "file": tmp_path / "coordination",
+    }[wrong]
+    assert [issue.kind for issue in coordination.run(target)] == ["invalid_coordination_root"]
+    assert coordination.main(["--root", str(target)]) == 1
+    assert "FAIL: 1 fatal" in capsys.readouterr().out
+
+
+def test_cli_names_itself_and_refuses_both_locations(tmp_path, capsys) -> None:
+    with pytest.raises(SystemExit) as raised:
+        coordination.main(["--help"])
+    assert raised.value.code == 0
+    assert capsys.readouterr().out.startswith("usage: bin/pipeline check coordination ")
+    with pytest.raises(SystemExit) as raised:
+        coordination.main(["--repo-root", str(tmp_path), "--root", str(tmp_path)])
+    assert raised.value.code == 2
+    assert "bin/pipeline check coordination: error:" in capsys.readouterr().err

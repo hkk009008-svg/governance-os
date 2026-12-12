@@ -1,2 +1,9 @@
+# Text is committed and checked out as LF on every platform, so hashes,
+# scripts, and byte budgets agree between Windows and POSIX checkouts even
+# where Git for Windows sets core.autocrlf=true system-wide.
+* text=auto eol=lf
 bin/pipeline text eol=lf
 pipeline/git-pipeline-team text eol=lf
+# Formal artifacts are compared byte for byte with their Git blobs: never
+# convert them.
+coordination/mailbox/sent/** -text
