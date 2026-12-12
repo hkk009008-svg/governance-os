@@ -11,7 +11,7 @@ import pytest
 import harness_preflight as preflight
 
 
-MEMBERS = ("codex", "claude") if os.name == "nt" else ("codex", "claude", "agy")
+MEMBERS = ("codex", "claude", "agy")
 
 
 def test_checked_in_adapters_complete_real_handshakes(repo_root: Path) -> None:
@@ -25,7 +25,7 @@ def test_configured_adapters_take_precedence_over_git_alias(repo_root: Path, mon
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "alias.pipeline-team")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "version")
-    rows = preflight.check_team_handshakes(repo_root, ("codex", "claude"))
+    rows = preflight.check_team_handshakes(repo_root, MEMBERS)
     assert all(row.ok for row in rows), [row.detail for row in rows]
 
 

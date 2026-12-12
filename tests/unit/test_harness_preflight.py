@@ -58,9 +58,9 @@ def _project_configs(
     )
     (plugin / "mcp_config.json").write_text(
         json.dumps({"mcpServers": {"pipeline-team": {
-            "command": "./bin/pipeline",
-            "args": ["team", "serve", "--member", "agy"],
-            "cwd": ".",
+            "command": "git",
+            "args": ["--exec-path=./pipeline", "pipeline-team", "--member", "agy"],
+            "cwd": "../../..",
         }}}),
         encoding="utf-8",
     )
@@ -264,9 +264,9 @@ def test_missing_or_malformed_agy_plugin_manifest_fails(tmp_path: Path) -> None:
     plugin.mkdir(parents=True)
     (plugin / "mcp_config.json").write_text(
         json.dumps({"mcpServers": {"pipeline-team": {
-            "command": "./bin/pipeline",
-            "args": ["team", "serve", "--member", "agy"],
-            "cwd": ".",
+            "command": "git",
+            "args": ["--exec-path=./pipeline", "pipeline-team", "--member", "agy"],
+            "cwd": "../../..",
         }}}),
         encoding="utf-8",
     )
@@ -281,6 +281,30 @@ def test_missing_or_malformed_agy_plugin_manifest_fails(tmp_path: Path) -> None:
     malformed = {row.harness: row for row in preflight.check_team_configs(tmp_path)}
     assert not malformed["agy"].ok
     assert "manifest name" in malformed["agy"].detail
+
+
+def test_agy_plugin_rejects_wrong_cwd_or_posix_only_command(tmp_path: Path) -> None:
+    for bad_config in (
+        {
+            "command": "git",
+            "args": ["--exec-path=./pipeline", "pipeline-team", "--member", "agy"],
+            "cwd": ".",
+        },
+        {
+            "command": "./bin/pipeline",
+            "args": ["team", "serve", "--member", "agy"],
+            "cwd": "../../..",
+        },
+    ):
+        root = tmp_path / ("bad_cwd" if bad_config["cwd"] == "." else "bad_cmd")
+        _project_configs(root)
+        (root / ".agents/plugins/pipeline-team/mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"pipeline-team": bad_config}}),
+            encoding="utf-8",
+        )
+        rows = {row.harness: row for row in preflight.check_team_configs(root)}
+        assert not rows["agy"].ok
+        assert rows["codex"].ok and rows["claude"].ok
 
 
 def test_main_fails_when_any_required_app_check_fails(

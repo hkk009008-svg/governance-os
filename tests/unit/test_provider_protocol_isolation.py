@@ -27,8 +27,7 @@ def _adapters() -> dict[str, dict]:
 
 def test_each_app_identity_is_fixed_by_argv_not_environment() -> None:
     for member, adapter in _adapters().items():
-        prefix = ["team", "serve"] if member == "agy" else ["--exec-path=./pipeline", "pipeline-team"]
-        assert adapter["args"] == [*prefix, "--member", member]
+        assert adapter["args"] == ["--exec-path=./pipeline", "pipeline-team", "--member", member]
         assert adapter.get("env") in (None, {})
         assert all("${" not in argument for argument in adapter["args"])
 

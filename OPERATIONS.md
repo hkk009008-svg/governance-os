@@ -60,35 +60,35 @@ whose request is gone is an advisory, not a veto.
 
 ## Troubleshoot
 
-On Windows, open this checkout as the trusted project in both Codex and
-Claude Code in the Claude desktop app. Each project's stdio binding starts
-the checked-in team adapter with Git for Windows installed in the protected
-`Program Files/Git` location and available as `git` on PATH. A Windows Python 3.13+
-installation must be available as `python.exe` on the desktop apps' PATH
-or under `.venv/Scripts` in the primary checkout. From the project root,
-run the two adapter handshakes in a disposable repository with:
+On Windows, open this checkout as the trusted project in Codex, Claude Code
+in the Claude desktop app, and Antigravity (`pipeline-team` plugin). Each
+project's stdio binding starts the checked-in team adapter with Git for Windows
+installed in `Program Files/Git` and available as `git` on PATH, plus Windows
+Python 3.13+ (`python.exe` on PATH or `.venv/Scripts`). From the project root,
+run all three adapter handshakes in a disposable repository with:
 
 ```powershell
-python pipeline/cli.py preflight --member codex --member claude
+python pipeline/cli.py preflight
 ```
 
 The handshakes exercise the configured commands. An already-running session
 can use the same mailbox through its own shell while MCP configuration
-reloads. From this checkout, run the following with your own member label
-(`codex` or `claude`):
+reloads. From this checkout, run with your own member label (`codex`,
+`claude`, or `agy`):
 
 ```powershell
-python pipeline/cli.py team call --member codex team_status
+python pipeline/cli.py team call --member agy team_status
 ```
 
 For a call with arguments, append `--stdin` and pipe a UTF-8 JSON object.
 For `team_wait`, use the `resume_cursor` from your status as `after_id`.
 The receiving session must call `team_wait` to receive a queued message.
-While working in another project, both apps can use the same Pipeline checkout
-explicitly. For example, Claude can read this checkout's inbox from AutoMarket:
+While working in another project, all three apps can use the same Pipeline
+checkout explicitly. For example, Claude or AGY can read this checkout's inbox
+from AutoMarket:
 
 ```powershell
-python -X utf8 C:/governance-os/pipeline/cli.py team call --repo-root C:/governance-os --member claude team_wait
+python -X utf8 C:/governance-os/pipeline/cli.py team call --repo-root C:/governance-os --member agy team_wait
 ```
 
 To verify a live exchange, send a question and have the other app answer with

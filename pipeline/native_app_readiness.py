@@ -27,6 +27,7 @@ DEFAULT_AGY_TOOL_ROOTS = tuple(
 )
 AGY_PLUGIN_CONFIG = Path(".agents/plugins/pipeline-team/mcp_config.json")
 AGY_PLUGIN_MANIFEST = Path(".agents/plugins/pipeline-team/plugin.json")
+AGY_PLUGIN_CWD = "../../.."
 class NativeResult(NamedTuple):
     harness: str
     ok: bool
@@ -52,7 +53,9 @@ def _many(value: Path | tuple[Path, ...]) -> tuple[Path, ...]:
 
 def _owned(path: Path, kind, *, private: bool = False):
     if os.name == "nt":
-        raise ValueError("the AGY permission check requires POSIX ownership")
+        import team_windows
+
+        return team_windows.validate_owned(path, kind, private=private)
     info = path.lstat()
     if (
         not kind(info.st_mode)
@@ -172,8 +175,8 @@ def load_agy_plugin_config(root: Path) -> dict:
     if not isinstance(servers, dict) or set(servers) != {SERVER}:
         raise ValueError("Antigravity plugin must configure exactly pipeline-team")
     config = servers[SERVER]
-    expected = {"command": "./bin/pipeline", "args": ["team", "serve", "--member", "agy"], "cwd": "."}
-    if config != expected:
+    expected = {"command": "git", "args": portable_team_args("agy"), "cwd": AGY_PLUGIN_CWD}
+    if config != expected or (root / AGY_PLUGIN_CONFIG.parent / AGY_PLUGIN_CWD).resolve() != root.resolve():
         raise ValueError("Antigravity pipeline-team binding is not the exact member=agy adapter")
     return config
 

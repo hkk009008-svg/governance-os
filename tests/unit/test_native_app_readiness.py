@@ -51,9 +51,9 @@ def _agy_plugin(root: Path) -> None:
     )
     config.write_text(
         json.dumps({"mcpServers": {native.SERVER: {
-            "command": "./bin/pipeline",
-            "args": ["team", "serve", "--member", "agy"],
-            "cwd": ".",
+            "command": "git",
+            "args": native.portable_team_args("agy"),
+            "cwd": native.AGY_PLUGIN_CWD,
         }}}) + "\n",
         encoding="utf-8",
     )
@@ -62,7 +62,13 @@ def _agy_plugin(root: Path) -> None:
 def _native_tools(root: Path, tools_root: Path) -> None:
     _agy_plugin(root)
     directory = tools_root / native.SERVER
-    directory.mkdir(parents=True)
+    if os.name == "nt":
+        import team_windows
+
+        tools_root.mkdir(parents=True, exist_ok=True)
+        team_windows.secure_directory(directory)
+    else:
+        directory.mkdir(parents=True)
     for tool, payload in native._tool_payloads().items():
         (directory / f"{tool}.json").write_text(
             json.dumps(payload),

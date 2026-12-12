@@ -1,4 +1,4 @@
 #!/bin/sh
 # Git for Windows supplies this interpreter for external Git commands.
-# Both desktop clients start in the trusted project root.
+# All three desktop clients start in the trusted project root.
 exec ./bin/pipeline team serve "$@"

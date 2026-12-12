@@ -206,6 +206,20 @@ def validate_repository_owner(common_dir: Path) -> None:
     _assert_user_owner(owner)
 
 
+def validate_owned(path: Path, kind, *, private: bool = False):
+    """Require a non-reparse path of ``kind`` owned by the current Windows user."""
+    path = Path(path)
+    info = path.lstat()
+    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or not kind(info.st_mode):
+        raise ValueError(f"{path} is not an owned trusted path")
+    if private:
+        validate_private(path)
+    else:
+        owner, _ = _security(path, owner_only=True)
+        _assert_user_owner(owner)
+    return info
+
+
 def secure_directory(path: Path) -> None:
     """Create with a private inheritable DACL, or validate an existing directory."""
     path = Path(path)

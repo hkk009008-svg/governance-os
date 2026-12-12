@@ -22,6 +22,8 @@ from pathlib import Path
 import team
 import team_store
 from native_app_readiness import (
+    AGY_PLUGIN_CONFIG,
+    AGY_PLUGIN_CWD,
     DEFAULT_AGY_SETTINGS,
     TEAM_TOOLS,
     NativeResult as Result,
@@ -116,13 +118,10 @@ def _load_member_config(root: Path, member: str) -> dict:
 
 
 def _validate_member_config(root: Path, member: str, config: dict) -> None:
-    if member == "agy":
-        command, expected_args = "./bin/pipeline", ["team", "serve", "--member", member]
-    else:
-        command, expected_args = "git", portable_team_args(member)
-        launcher = root / "pipeline/git-pipeline-team"
-        if launcher.is_symlink() or not launcher.is_file() or not os.access(launcher, os.X_OK):
-            raise ValueError("repository team launcher is missing or not executable")
+    command, expected_args = "git", portable_team_args(member)
+    launcher = root / "pipeline/git-pipeline-team"
+    if launcher.is_symlink() or not launcher.is_file() or not os.access(launcher, os.X_OK):
+        raise ValueError("repository team launcher is missing or not executable")
     if config.get("args") != expected_args:
         raise ValueError(f"{member} label must be configured by args {expected_args!r}, got {config.get('args')!r}")
     if config.get("command") != command or not (root / "bin/pipeline").is_file():
@@ -131,7 +130,12 @@ def _validate_member_config(root: Path, member: str, config: dict) -> None:
         raise ValueError(f"unsupported config keys: {sorted(extras)}")
     if config.get("type", "stdio") != "stdio":
         raise ValueError("pipeline-team must use stdio transport")
-    if config.get("cwd", ".") != ".":
+    if member == "agy":
+        if config.get("cwd") != AGY_PLUGIN_CWD or (
+            root / AGY_PLUGIN_CONFIG.parent / AGY_PLUGIN_CWD
+        ).resolve() != root.resolve():
+            raise ValueError(f"AGY plugin cwd must be {AGY_PLUGIN_CWD!r} resolving to repository root")
+    elif config.get("cwd", ".") != ".":
         raise ValueError("workspace cwd, when present, must be '.'")
     if config.get("env") not in ({}, None):
         raise ValueError("team label and repository may not come from environment overrides")
@@ -423,9 +427,14 @@ def check_team_handshakes(root: Path, members=team.MEMBERS) -> list[Result]:
             try:
                 config = _load_member_config(root, member)
                 _validate_member_config(root, member, config)
+                run_cwd = (
+                    (root / AGY_PLUGIN_CONFIG.parent / config["cwd"]).resolve()
+                    if member == "agy"
+                    else root
+                )
                 completed = _run_handshake(
                     [config["command"], *config["args"], "--repo-root", str(test_repo)],
-                    cwd=root, env=environment,
+                    cwd=run_cwd, env=environment,
                 )
             except (OSError, ValueError, json.JSONDecodeError, tomllib.TOMLDecodeError, subprocess.SubprocessError) as exc:
                 results.append(Result(member, False, f"handshake failed: {exc}"))

@@ -99,3 +99,35 @@ def test_known_folder_ignores_environment_and_git_ignores_path(monkeypatch, tmp_
     assert actual != tmp_path and actual.is_absolute()
     fixed_git = Path(team_windows.repository_git())
     assert fixed_git.parent.parent.name == "Git" and fixed_git.is_file()
+
+
+def test_validate_owned_checks_kind_reparse_owner_and_private(tmp_path, monkeypatch):
+    import stat
+
+    directory = tmp_path / "owned"
+    team_windows.secure_directory(directory)
+    file = directory / "config.json"
+    file.write_text("{}", encoding="utf-8")
+
+    team_windows.validate_owned(file, stat.S_ISREG)
+    team_windows.validate_owned(directory, stat.S_ISDIR, private=True)
+
+    with pytest.raises(ValueError, match="not an owned trusted path"):
+        team_windows.validate_owned(directory, stat.S_ISREG)
+
+    import _winapi
+
+    junction = tmp_path / "junction"
+    _winapi.CreateJunction(str(directory), str(junction))
+    with pytest.raises(ValueError, match="not an owned trusted path"):
+        team_windows.validate_owned(junction, stat.S_ISDIR)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(team_windows, "_security", lambda *_a, **_k: ("S-1-1-0", []))
+        with pytest.raises(ValueError, match="owned by the current Windows user"):
+            team_windows.validate_owned(file, stat.S_ISREG)
+
+    icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+    subprocess.run([icacls, file, "/grant", "*S-1-1-0:(R)"], check=True, capture_output=True)
+    with pytest.raises(ValueError, match="another Windows principal"):
+        team_windows.validate_owned(file, stat.S_ISREG, private=True)
