@@ -4,7 +4,8 @@
 # Resolves the primary checkout's interpreter from either the primary checkout
 # or a linked worktree (worktrees intentionally carry no duplicate .venv), and
 # clears GIT_INDEX_FILE so no caller has to remember either. Falls back to
-# python3 when the venv is absent so `bin/pipeline --help` still answers.
+# python3 (python.exe on Windows) when the venv is absent, and says so, so
+# `bin/pipeline --help` still answers.
 set -eu
 
 unset GIT_INDEX_FILE
@@ -25,24 +26,28 @@ else
     primary_root="$tool_root"
 fi
 
-pipeline_python="$primary_root/.venv/bin/python"
 case "$pipeline_git" in
     /cmd/git.exe)
         pipeline_python="$primary_root/.venv/Scripts/python.exe"
-        if [ ! -x "$pipeline_python" ]; then
-            pipeline_python=$(command -v python.exe || true)
-        fi
+        fallback=python.exe
+        venv_hint='py -3.13 -m venv .venv; .venv\Scripts\python.exe -m pip install --require-hashes -r requirements-dev.txt'
         # Stdio MCP uses UTF-8 independently of the Windows console code page.
         export PYTHONUTF8=1
+        ;;
+    *)
+        pipeline_python="$primary_root/.venv/bin/python"
+        fallback=python3
+        venv_hint='python3 -m venv .venv && .venv/bin/pip install --require-hashes -r requirements-dev.txt'
         ;;
 esac
 if [ ! -x "$pipeline_python" ]; then
     # Keep help usable in a fresh clone; dependency failures are environment
     # failures, not evidence that the candidate behavior is incorrect.
-    pipeline_python=$(command -v python3 || true)
-    echo "pipeline: $primary_root/.venv is absent; falling back to ${pipeline_python:-no python3}." >&2
+    pipeline_python=$(command -v "$fallback" || true)
+    echo "pipeline: $primary_root/.venv is absent; falling back to ${pipeline_python:-no $fallback}." >&2
     echo "pipeline: checks require the pinned dependencies; the fallback may not have them." >&2
-    echo "pipeline: python3 -m venv .venv && .venv/bin/pip install --require-hashes -r requirements-dev.txt" >&2
+    # printf, not echo: some sh echo builtins expand the hint's backslashes.
+    printf 'pipeline: %s\n' "$venv_hint" >&2
 fi
 if [ -z "$pipeline_python" ] || [ ! -x "$pipeline_python" ]; then
     echo "pipeline: no Python interpreter available" >&2

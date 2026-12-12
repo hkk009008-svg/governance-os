@@ -2,9 +2,31 @@
 
 from __future__ import annotations
 
+import unicodedata
 from pathlib import Path
 
 from status_team_store import TEAM_MEMBERS
+
+# Controls (C0, DEL, C1), format characters such as bidi overrides,
+# surrogates, and the line and paragraph separators.
+_INERT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def display_line(text: str) -> str:
+    """``text`` as one inert terminal line, each unsafe character escaped.
+
+    Focus notes, member names, artifact names and subjects, and error details
+    come from peers or the filesystem. Printed verbatim, a vertical tab, NEL,
+    or U+2028 starts a line that reads as the digest's own, and an ESC or CSI
+    sequence rewrites the terminal. Those characters are shown as their
+    Python escapes instead; JSON output keeps the raw values.
+    """
+    return "".join(
+        char.encode("unicode_escape").decode("ascii")
+        if unicodedata.category(char) in _INERT_CATEGORIES
+        else char
+        for char in text
+    )
 
 
 def _readiness_rows(results: list) -> dict[str, dict]:
@@ -56,7 +78,7 @@ def collect_desktop_readiness(repo_root: Path, *, desktop: bool | None = None) -
         "manifests": manifests,
         "detail": (
             ("static app and project-config checks passed" if desktop
-             else "project-config checks passed; app bundles not checked on this platform")
+             else "project-config checks passed; app bundles are checked only on macOS")
             if ready
             else "one or more app/config checks failed"
         ),
@@ -87,7 +109,7 @@ def render_orientation_snapshot(snapshot: dict, *, verbose: bool = False) -> str
         if desktop.get("apps_checked", bool(desktop.get("apps"))):
             lines.append(f"Apps: {_readiness_labels(desktop['apps'])}")
         else:
-            lines.append("Apps: not checked on this platform (bin/pipeline preflight --desktop)")
+            lines.append("Apps: bundle identity is checked only on macOS")
         lines.append(f"App configs: {_readiness_labels(desktop['manifests'])}")
         failed = [
             row
@@ -128,17 +150,12 @@ def render_orientation_snapshot(snapshot: dict, *, verbose: bool = False) -> str
     if review is not None:
         current = review.get("current_request")
         pending = review.get("pending_requests", [current] if current else [])
-        failed = review.get("failed_review")
+        # A failed review always sets the blocker, so it needs no branch here.
         blocker = review.get("blocker")
         if blocker:
             lines.append(f"Formal review: BLOCKED ({blocker})")
         elif pending:
             lines.append(f"Formal review: {len(pending)} pending")
-        elif failed is not None:
-            lines.append(
-                f"Formal review: failed {failed['report_path']}@"
-                f"{failed['report_commit']}"
-            )
         else:
             lines.append("Formal review: none")
         for request in pending:
@@ -163,4 +180,4 @@ def render_orientation_snapshot(snapshot: dict, *, verbose: bool = False) -> str
                     f"for {item['request_path']}@{item['request_commit']}"
                 )
         lines.append("Integration admission: not run (use check admission --base <sha> --head <sha>)")
-    return "\n".join(lines) + "\n"
+    return "".join(display_line(line) + "\n" for line in lines)
