@@ -307,6 +307,133 @@ def test_agy_plugin_rejects_wrong_cwd_or_posix_only_command(tmp_path: Path) -> N
         assert rows["codex"].ok and rows["claude"].ok
 
 
+_AGY_BINDING = {
+    "command": "git",
+    "args": ["--exec-path=./pipeline", "pipeline-team", "--member", "agy"],
+    "cwd": "../../..",
+}
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        {"cwd": "."},
+        {"cwd": "../.."},
+        {"cwd": "../../../.."},
+        {"cwd": None},
+        {"type": "stdio"},
+        {"env": {}},
+        {"env": {"PIPELINE_TEAM_MEMBER": "codex"}},
+        {"args": ["--exec-path=./pipeline", "pipeline-team", "--member", "codex"]},
+        {"command": "./bin/pipeline"},
+    ),
+)
+def test_agy_binding_is_pinned_before_generic_member_validation(
+    tmp_path: Path, change: dict,
+) -> None:
+    # _validate_member_config only ever sees what load_agy_plugin_config returned,
+    # so the exact AGY binding (cwd included) is enforced in one place.
+    _project_configs(tmp_path)
+    config = {**_AGY_BINDING, **change}
+    config = {key: value for key, value in config.items() if value is not None}
+    (tmp_path / ".agents/plugins/pipeline-team/mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"pipeline-team": config}}), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="not the exact member=agy adapter"):
+        preflight.load_agy_plugin_config(tmp_path)
+    row = {row.harness: row for row in preflight.check_team_configs(tmp_path)}["agy"]
+    assert not row.ok and "not the exact member=agy adapter" in row.detail
+
+
+def test_codex_and_claude_keep_their_workspace_cwd_rule(tmp_path: Path) -> None:
+    _project_configs(tmp_path)
+    mcp = tmp_path / ".mcp.json"
+    payload = json.loads(mcp.read_text(encoding="utf-8"))
+    payload["mcpServers"]["pipeline-team"]["cwd"] = "../../.."
+    mcp.write_text(json.dumps(payload), encoding="utf-8")
+
+    rows = {row.harness: row for row in preflight.check_team_configs(tmp_path)}
+
+    assert not rows["claude"].ok and "cwd" in rows["claude"].detail
+    assert rows["codex"].ok and rows["agy"].ok
+
+
+@pytest.mark.parametrize("target", (".mcp.json", ".codex/config.toml", ".claude/settings.json"))
+def test_deeply_nested_project_config_is_a_fail_row(tmp_path: Path, target: str) -> None:
+    _project_configs(tmp_path)
+    nested = "a = " + "[" * 100_000 if target.endswith(".toml") else "[" * 100_000
+    (tmp_path / target).write_text(nested, encoding="utf-8")
+
+    rows = {row.harness: row for row in preflight.check_team_configs(tmp_path)}
+
+    member = "codex" if target.endswith(".toml") else "claude"
+    assert not rows[member].ok and "invalid" in rows[member].detail
+
+
+def test_app_identity_off_macos_is_reported_as_unchecked_not_missing(monkeypatch) -> None:
+    monkeypatch.setattr(preflight, "desktop_checks_default", lambda: False)
+
+    rows = preflight.check_apps()
+
+    assert {row.harness for row in rows} == {"codex", "claude", "agy"}
+    for row in rows:
+        assert not row.ok
+        assert "macOS" in row.detail and "not found" not in row.detail
+        assert "Applications" not in row.detail
+        assert not row.remedy.startswith("install")
+
+
+def test_explicit_applications_folder_is_checked_on_every_platform(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(preflight, "desktop_checks_default", lambda: False)
+    applications = tmp_path / "Applications"
+    for name in ("ChatGPT", "Claude", "Antigravity"):
+        _app(applications, name)
+
+    assert all(row.ok for row in preflight.check_apps(applications))
+
+
+def test_main_passes_no_applications_folder_unless_asked(
+    repo_root: Path, monkeypatch, capsys,
+) -> None:
+    seen = []
+    monkeypatch.setattr(preflight, "check_apps", lambda *a: seen.append(a) or [])
+    monkeypatch.setattr(preflight, "check_team_configs", lambda *_a: [])
+    monkeypatch.setattr(preflight, "check_team_handshakes", lambda *_a: [])
+    monkeypatch.setattr(preflight, "check_native_discovery", lambda *_a: [])
+    monkeypatch.setattr(preflight, "check_agy_app_permission", lambda *_a: preflight.Result("a", True, ""))
+    monkeypatch.setattr(preflight, "check_agy_permission", lambda *_a: preflight.Result("c", True, ""))
+
+    preflight.main(["--repo-root", str(repo_root), "--desktop"])
+    preflight.main(["--repo-root", str(repo_root), "--desktop", "--applications", "/x"])
+
+    assert seen == [(None,), (Path("/x"),)]
+
+
+def test_main_reports_both_agy_permission_scopes(
+    tmp_path: Path, repo_root: Path, monkeypatch, capsys,
+) -> None:
+    monkeypatch.setattr(preflight, "check_apps", lambda *_a: [])
+    monkeypatch.setattr(preflight, "check_team_configs", lambda *_a: [])
+    monkeypatch.setattr(preflight, "check_team_handshakes", lambda *_a: [])
+    monkeypatch.setattr(preflight, "check_native_discovery", lambda *_a: [])
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"userSettings": {"globalPermissionGrants": {
+        "allow": ["mcp(pipeline-team/*)"],
+    }}}), encoding="utf-8")
+
+    code = preflight.main([
+        "--repo-root", str(repo_root), "--desktop",
+        "--agy-settings", str(tmp_path / "absent.json"), "--agy-config", str(config),
+    ])
+
+    output = capsys.readouterr().out
+    assert "PASS agy-app-permission" in output and "PASS agy-cli-permission" in output
+    assert code == 0
+
+
 def test_main_fails_when_any_required_app_check_fails(
     repo_root: Path, monkeypatch, capsys
 ) -> None:
@@ -322,6 +449,11 @@ def test_main_fails_when_any_required_app_check_fails(
         preflight,
         "check_agy_permission",
         lambda *_a: preflight.Result("agy-permission", True, "fixture"),
+    )
+    monkeypatch.setattr(
+        preflight,
+        "check_agy_app_permission",
+        lambda *_a: preflight.Result("agy-app-permission", True, "fixture"),
     )
 
     assert preflight.main(["--repo-root", str(repo_root), "--desktop"]) == 1
@@ -341,6 +473,10 @@ def test_desktop_checks_are_opt_in_off_macos_and_default_on_it(
     monkeypatch.setattr(
         preflight, "check_agy_permission",
         lambda *_a: preflight.Result("agy-cli-permission", True, "fixture"),
+    )
+    monkeypatch.setattr(
+        preflight, "check_agy_app_permission",
+        lambda *_a: preflight.Result("agy-app-permission", True, "fixture"),
     )
 
     monkeypatch.setattr(preflight, "desktop_checks_default", lambda: False)
@@ -373,6 +509,11 @@ def test_main_requires_native_discovery_and_agy_permission(
         "check_agy_permission",
         lambda *_a: preflight.Result("agy-cli-permission", True, "green"),
     )
+    monkeypatch.setattr(
+        preflight,
+        "check_agy_app_permission",
+        lambda *_a: preflight.Result("agy-app-permission", True, "green"),
+    )
     assert preflight.main(["--repo-root", str(repo_root), "--desktop"]) == 1
     assert "FAIL agy-native-mcp" in capsys.readouterr().out
 
@@ -384,6 +525,19 @@ def test_main_requires_native_discovery_and_agy_permission(
     )
     assert preflight.main(["--repo-root", str(repo_root), "--desktop"]) == 1
     assert "FAIL agy-cli-permission" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        preflight,
+        "check_agy_permission",
+        lambda *_a: preflight.Result("agy-cli-permission", True, "green"),
+    )
+    monkeypatch.setattr(
+        preflight,
+        "check_agy_app_permission",
+        lambda *_a: preflight.Result("agy-app-permission", False, "app will ask"),
+    )
+    assert preflight.main(["--repo-root", str(repo_root), "--desktop"]) == 1
+    assert "FAIL agy-app-permission" in capsys.readouterr().out
 
 
 def test_every_green_row_has_a_measured_failure_mode(

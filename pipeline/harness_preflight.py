@@ -23,14 +23,17 @@ import team
 import team_store
 from native_app_readiness import (
     AGY_PLUGIN_CONFIG,
-    AGY_PLUGIN_CWD,
+    AGY_PLUGIN_MANIFEST as _AGY_PLUGIN_MANIFEST,
+    DEFAULT_AGY_CONFIG,
     DEFAULT_AGY_SETTINGS,
     TEAM_TOOLS,
     NativeResult as Result,
+    check_agy_app_permission,
     check_agy_permission,
     check_native_discovery,
     load_agy_plugin_config,
-    portable_team_args,
+    read_structured,
+    team_binding,
 )
 
 
@@ -48,9 +51,9 @@ APP_BUNDLES = {
 CONFIG_PATHS = {
     "codex": ".codex/config.toml",
     "claude": ".mcp.json",
-    "agy": ".agents/plugins/pipeline-team/mcp_config.json",
+    "agy": AGY_PLUGIN_CONFIG.as_posix(),
 }
-AGY_PLUGIN_MANIFEST = ".agents/plugins/pipeline-team/plugin.json"
+AGY_PLUGIN_MANIFEST = _AGY_PLUGIN_MANIFEST.as_posix()
 
 
 def desktop_checks_default() -> bool:
@@ -58,7 +61,24 @@ def desktop_checks_default() -> bool:
     return sys.platform == "darwin"
 
 
-def check_apps(applications: Path = Path("/Applications")) -> list[Result]:
+def check_apps(applications: Path | None = None) -> list[Result]:
+    """Verify each app's bundle identity, under /Applications unless told otherwise.
+
+    Bundle identity exists only on macOS. Elsewhere, unless a folder is named,
+    each row says the identity went unchecked rather than that the app is
+    missing; it stays a FAIL because nothing was verified.
+    """
+    if applications is None:
+        if not desktop_checks_default():
+            return [
+                Result(
+                    member, False,
+                    f"app bundle identity is checkable only on macOS; not checked on {sys.platform}",
+                    "confirm the desktop app yourself, or run --desktop on macOS",
+                )
+                for member in APP_BUNDLES
+            ]
+        applications = Path("/Applications")
     results = []
     for member, identities in APP_BUNDLES.items():
         present = [item for item in identities if (applications / item[0]).is_dir()]
@@ -96,11 +116,7 @@ def _load_member_config(root: Path, member: str) -> dict:
     if member == "agy":
         return load_agy_plugin_config(root)
     path = root / CONFIG_PATHS[member]
-    payload = (
-        tomllib.loads(path.read_text(encoding="utf-8"))
-        if member == "codex"
-        else json.loads(path.read_text(encoding="utf-8"))
-    )
+    payload = read_structured(path, toml=member == "codex")
     table = "mcp_servers" if member == "codex" else "mcpServers"
     if not isinstance(payload, dict) or set(payload) != {table}:
         raise ValueError(f"project config must contain only the {table} table")
@@ -118,31 +134,25 @@ def _load_member_config(root: Path, member: str) -> dict:
 
 
 def _validate_member_config(root: Path, member: str, config: dict) -> None:
-    command, expected_args = "git", portable_team_args(member)
+    """Check one loaded entry; AGY's arrives already pinned by load_agy_plugin_config."""
+    expected = team_binding(member)
     launcher = root / "pipeline/git-pipeline-team"
     if launcher.is_symlink() or not launcher.is_file() or not os.access(launcher, os.X_OK):
         raise ValueError("repository team launcher is missing or not executable")
-    if config.get("args") != expected_args:
-        raise ValueError(f"{member} label must be configured by args {expected_args!r}, got {config.get('args')!r}")
-    if config.get("command") != command or not (root / "bin/pipeline").is_file():
+    if config.get("args") != expected["args"]:
+        raise ValueError(f"{member} label must be configured by args {expected['args']!r}, got {config.get('args')!r}")
+    if config.get("command") != expected["command"] or not (root / "bin/pipeline").is_file():
         raise ValueError("command must use the repository team launcher")
     if extras := set(config) - {"command", "args", "type", "cwd", "env"}:
         raise ValueError(f"unsupported config keys: {sorted(extras)}")
     if config.get("type", "stdio") != "stdio":
         raise ValueError("pipeline-team must use stdio transport")
-    if member == "agy":
-        if config.get("cwd") != AGY_PLUGIN_CWD or (
-            root / AGY_PLUGIN_CONFIG.parent / AGY_PLUGIN_CWD
-        ).resolve() != root.resolve():
-            raise ValueError(f"AGY plugin cwd must be {AGY_PLUGIN_CWD!r} resolving to repository root")
-    elif config.get("cwd", ".") != ".":
-        raise ValueError("workspace cwd, when present, must be '.'")
+    if config.get("cwd", ".") != expected.get("cwd", "."):
+        raise ValueError(f"workspace cwd, when present, must be {expected.get('cwd', '.')!r}")
     if config.get("env") not in ({}, None):
         raise ValueError("team label and repository may not come from environment overrides")
     if member == "claude":
-        settings = json.loads(
-            (root / ".claude/settings.json").read_text(encoding="utf-8")
-        )
+        settings = read_structured(root / ".claude/settings.json")
         if not isinstance(settings, dict):
             raise ValueError("Claude project settings must be an object")
         allowed_settings = {
@@ -200,6 +210,44 @@ def _send_protocol_line(process: subprocess.Popen, payload: dict) -> None:
     process.stdin.flush()
 
 
+def _kill_job_on_close(kernel, job) -> None:
+    """Make Windows end every job process when the last job handle closes.
+
+    A hard-killed preflight (TerminateProcess) runs no finally block; this limit
+    still takes a wedged adapter and its descendants down with it.
+    """
+    import ctypes
+
+    class BasicLimits(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimits),
+            ("IoInfo", ctypes.c_uint64 * 6),  # IO_COUNTERS
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    limits = ExtendedLimits()
+    limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    # 9 is JobObjectExtendedLimitInformation; the basic class cannot carry this flag.
+    if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 @contextmanager
 def _disposable_adapter(argv, *, cwd, env, stderr):
     """Confine timeout cleanup to the process group or job owned by this probe."""
@@ -215,6 +263,7 @@ def _disposable_adapter(argv, *, cwd, env, stderr):
             if not job.value:
                 raise ctypes.WinError(ctypes.get_last_error())
             resources.callback(kernel.CloseHandle, job)
+            _kill_job_on_close(kernel, job)
             # The base interpreter (not the venv redirector) waits for membership
             # in our private job before it starts the adapter or any descendants.
             bootstrap = (
@@ -250,10 +299,60 @@ def _disposable_adapter(argv, *, cwd, env, stderr):
             process.wait(timeout=2)
 
 
+def _nonblocking_reader(pipe):
+    """Return a read() that never blocks: bytes, None while empty, b"" at EOF.
+
+    POSIX sets O_NONBLOCK. Windows CPython 3.11 cannot do that for pipes (no
+    os.set_blocking), so on Windows PeekNamedPipe reports how many bytes are
+    waiting and only those are read.
+    """
+    if os.name != "nt":
+        os.set_blocking(pipe.fileno(), False)
+        return lambda: pipe.read(64 * 1024)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    peek.argtypes = (
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPDWORD,
+    )
+    peek.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(pipe.fileno())
+
+    def read():
+        waiting = wintypes.DWORD()
+        if not peek(handle, None, 0, None, ctypes.byref(waiting), None):
+            error = ctypes.get_last_error()
+            if error == 109:  # ERROR_BROKEN_PIPE: drained, and every writer closed
+                return b""
+            raise ctypes.WinError(error)
+        return pipe.read(min(waiting.value, 64 * 1024)) if waiting.value else None
+
+    return read
+
+
+def _captured(errors) -> str:
+    errors.seek(0)
+    return errors.read(os.fstat(errors.fileno()).st_size).decode("utf-8", "replace")
+
+
+def _stderr_tail(stderr: str, *, lines: int = 5, chars: int = 800) -> str:
+    """The last few stderr lines on one line, bounded for a preflight row."""
+    kept = [line.strip() for line in stderr.splitlines() if line.strip()][-lines:]
+    text = " | ".join(kept)
+    return text if len(text) <= chars else "..." + text[-chars:]
+
+
 def _run_handshake(
     argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float = 10,
 ) -> subprocess.CompletedProcess:
-    """Exchange MCP frames in lifecycle order with a disposable adapter."""
+    """Exchange MCP frames in lifecycle order with a disposable adapter.
+
+    An adapter that exits or stops reading early still yields its exit status
+    and stderr; a timeout carries the stderr captured so far.
+    """
 
     deadline = time.monotonic() + timeout
 
@@ -265,12 +364,12 @@ def _run_handshake(
 
     def read_lines(pipe):
         # A wrapper may exit while a descendant still has this pipe open. A
-        # nonblocking FileIO lets us close our end without waiting for EOF.
-        os.set_blocking(pipe.fileno(), False)
+        # nonblocking read lets us close our end without waiting for EOF.
+        read = _nonblocking_reader(pipe)
         pending = bytearray()
         while True:
             seconds = remaining()
-            chunk = pipe.read(64 * 1024)
+            chunk = read()
             if chunk is None:
                 time.sleep(min(0.01, seconds))
                 continue
@@ -285,41 +384,47 @@ def _run_handshake(
                 pending.clear()
             pending.extend(parts[-1])
 
-    with tempfile.TemporaryFile() as errors, _disposable_adapter(
-        argv, cwd=cwd, env=env, stderr=errors,
-    ) as process:
-        lines = read_lines(process.stdout)
-        stdout = []
-
-        def receive():
-            line = next(lines, None)
-            if line is None:
-                raise OSError("adapter closed stdout before completing the handshake")
-            stdout.append(line)
-
-        initialize, initialized, listed, status = _handshake_requests()
-        _send_protocol_line(process, initialize)
-        receive()
+    with tempfile.TemporaryFile() as errors:
         try:
-            first = json.loads(stdout[0])
-        except json.JSONDecodeError:
-            first = None
-        if (
-            isinstance(first, dict)
-            and first.get("id") == 1
-            and isinstance(first.get("result"), dict)
-        ):
-            _send_protocol_line(process, initialized)
-            _send_protocol_line(process, listed)
-            receive()
-            _send_protocol_line(process, status)
-            receive()
-        process.stdin.close()
-        stdout.extend(lines)
-        returncode = process.wait(timeout=remaining())
-        errors.seek(0)
-        stderr = errors.read(os.fstat(errors.fileno()).st_size).decode("utf-8", "replace")
-        return subprocess.CompletedProcess(argv, returncode, "".join(stdout), stderr)
+            with _disposable_adapter(argv, cwd=cwd, env=env, stderr=errors) as process:
+                lines = read_lines(process.stdout)
+                stdout = []
+
+                def exchange(*frames) -> bool:
+                    """Send frames, then read one reply; False once the adapter is gone."""
+                    try:
+                        for frame in frames:
+                            _send_protocol_line(process, frame)
+                    except OSError:  # EPIPE on POSIX, EINVAL on Windows: reader exited
+                        return False
+                    line = next(lines, None)
+                    if line is None:
+                        return False
+                    stdout.append(line)
+                    return True
+
+                initialize, initialized, listed, status = _handshake_requests()
+                if exchange(initialize):
+                    try:
+                        first = json.loads(stdout[0])
+                    except json.JSONDecodeError:
+                        first = None
+                    if (
+                        isinstance(first, dict)
+                        and first.get("id") == 1
+                        and isinstance(first.get("result"), dict)
+                    ):
+                        if exchange(initialized, listed):
+                            exchange(status)
+                # Fewer than three replies fail _handshake_valid; the exit status
+                # and stderr below say why.
+                process.stdin.close()
+                stdout.extend(lines)
+                returncode = process.wait(timeout=remaining())
+                return subprocess.CompletedProcess(argv, returncode, "".join(stdout), _captured(errors))
+        except subprocess.TimeoutExpired as expired:
+            expired.stderr = _captured(errors)
+            raise
 
 
 def _handshake_valid(stdout: str, member: str) -> tuple[bool, str]:
@@ -414,7 +519,8 @@ def check_team_handshakes(root: Path, members=team.MEMBERS) -> list[Result]:
                 [git, "init", "-q", "-b", "main"], cwd=test_repo,
                 env={key: value for key, value in environment.items() if not key.startswith("GIT_")},
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE, text=True, timeout=10, check=True,
+                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                timeout=10, check=True,
             )
             if os.name == "nt":
                 store = team_store.mailbox_path((test_repo / ".git").resolve())
@@ -437,13 +543,19 @@ def check_team_handshakes(root: Path, members=team.MEMBERS) -> list[Result]:
                     cwd=run_cwd, env=environment,
                 )
             except (OSError, ValueError, json.JSONDecodeError, tomllib.TOMLDecodeError, subprocess.SubprocessError) as exc:
-                results.append(Result(member, False, f"handshake failed: {exc}"))
+                detail = f"handshake failed: {exc}"
+                stderr = getattr(exc, "stderr", None)
+                if isinstance(stderr, str) and (tail := _stderr_tail(stderr)):
+                    detail += f"; stderr: {tail}"
+                results.append(Result(member, False, detail))
                 continue
             if completed.returncode:
-                detail = completed.stderr.strip() or "no stderr"
+                detail = _stderr_tail(completed.stderr) or "no stderr"
                 results.append(Result(member, False, f"adapter exited {completed.returncode}: {detail}"))
                 continue
             ok, detail = _handshake_valid(completed.stdout, member)
+            if not ok and (tail := _stderr_tail(completed.stderr)):
+                detail += f"; stderr: {tail}"
             results.append(Result(member, ok, detail, "inspect the app's MCP log" if not ok else ""))
     return results
 
@@ -453,8 +565,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--member", choices=team.MEMBERS, action="append",
                         help="check the project binding and transport for this member (repeatable)")
-    parser.add_argument("--applications", type=Path, default=Path("/Applications"))
+    parser.add_argument("--applications", type=Path, default=None,
+                        help="check app bundles in this folder (default: /Applications, macOS only)")
     parser.add_argument("--agy-settings", type=Path, default=DEFAULT_AGY_SETTINGS)
+    parser.add_argument("--agy-config", type=Path, default=DEFAULT_AGY_CONFIG)
     parser.add_argument(
         "--desktop", action=argparse.BooleanOptionalAction, default=None,
         help="also check app bundles, native discovery, and the AGY permission "
@@ -468,7 +582,10 @@ def main(argv: list[str] | None = None) -> int:
     if desktop:
         results = (
             check_apps(args.applications) + results + check_native_discovery(root)
-            + [check_agy_permission(args.agy_settings)]
+            + [
+                check_agy_app_permission(args.agy_config),
+                check_agy_permission(args.agy_settings, args.agy_config),
+            ]
         )
     for result in results:
         print(f"{'PASS' if result.ok else 'FAIL'} {result.harness}: {result.detail}")
