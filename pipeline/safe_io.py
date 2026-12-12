@@ -143,7 +143,9 @@ def write_all(descriptor: int, data: bytes) -> None:
 def create_exclusive(path: Path | str, data: bytes, mode: int = 0o600) -> None:
     """Create a new file holding exactly ``data`` and flush it to disk.
 
-    Raises ``FileExistsError`` if anything already exists at ``path``.
+    Raises ``FileExistsError`` if anything already exists at ``path``. On
+    Windows an existing link or junction there is refused before opening,
+    with ``SafeIOError``.
     """
     descriptor = open_nofollow(path, CREATE_FLAGS, mode)
     try:

@@ -101,9 +101,26 @@ def test_create_exclusive_never_writes_through_a_symlink(tmp_path: Path) -> None
     victim = tmp_path / "victim"
     victim.write_bytes(b"keep\n")
     _symlink_or_skip(tmp_path / "trap.md", victim)
-    with pytest.raises(OSError):
+    # POSIX refuses inside os.open (O_EXCL meets the link); Windows has no
+    # O_NOFOLLOW, so the link is refused before opening, with SafeIOError.
+    with pytest.raises((safe_io.SafeIOError, OSError)):
         safe_io.create_exclusive(tmp_path / "trap.md", b"overwrite")
     assert victim.read_bytes() == b"keep\n"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are a Windows reparse point")
+def test_create_exclusive_refuses_a_junction_before_opening_on_windows(tmp_path: Path) -> None:
+    # Creating a junction needs no privilege, so this runs where symlinks skip.
+    real = tmp_path / "real"
+    real.mkdir()
+    junction = tmp_path / "trap.md"
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), str(real)],
+        check=True, capture_output=True,
+    )
+    with pytest.raises(safe_io.SafeIOError, match="is a link"):
+        safe_io.create_exclusive(junction, b"overwrite")
+    assert list(real.iterdir()) == []
 
 
 def test_exclusive_lock_serializes_holders(tmp_path: Path) -> None:
