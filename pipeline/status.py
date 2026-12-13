@@ -128,19 +128,23 @@ def _review_state_key(repo_root: Path) -> tuple[Path, str] | None:
     """Fingerprint everything the review state depends on, or None if unknown.
 
     HEAD (which fixes the committed mailbox tree and the history the
-    validation walks), every worktree mailbox entry (inode, size, mtime, mode,
-    and a digest of its bytes), and the bytes of every validator module and
-    policy file all enter the key, so a new commit, a tampered artifact, or a
-    code or policy edit is a miss, never a stale hit. The digest matters: a
-    same-length rewrite with its timestamp restored leaves every stat field
-    unchanged.
+    validation walks), the integration tip (which decides which artifacts are
+    history and which are judged by the current rules), every worktree mailbox
+    entry (inode, size, mtime, mode, and a digest of its bytes), and the bytes
+    of every validator module and policy file (the reviewer policy among them)
+    all enter the key, so a new commit, a moved integration reference, a
+    tampered artifact, or a code or policy edit is a miss, never a stale hit.
+    The digest matters: a same-length rewrite with its timestamp restored
+    leaves every stat field unchanged.
     """
+    import check_coordination  # type: ignore
+
     try:
         head = _run_git(repo_root, ["rev-parse", "--verify", "HEAD^{commit}"])
         common = _run_git(
             repo_root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]
         )
-        parts = [head]
+        parts = [head, check_coordination.integration_tip(repo_root) or ""]
         sent = repo_root / "coordination/mailbox/sent"
         try:
             with os.scandir(sent) as entries:
@@ -152,6 +156,8 @@ def _review_state_key(repo_root: Path) -> tuple[Path, str] | None:
                     )
         except FileNotFoundError:
             parts.append("worktree-mailbox-absent")
+        # Every pipeline module (codex_protocol_model among them) and the
+        # reviewer policy config/model-families.toml are hashed here.
         parts.extend(_validator_digests(_VALIDATOR_ROOT))
         # Inside the guard: a POSIX file name that is not valid UTF-8 arrives
         # with surrogate escapes and cannot be encoded, which means "unknown",
@@ -173,6 +179,7 @@ def _state_from_json(data: dict):
             check_coordination.FailedVerifyRequest(**item) for item in data["failed"]
         ),
         problem=data["problem"],
+        unverified_approvals=tuple(data.get("unverified_approvals", ())),
         historical_failed=tuple(
             check_coordination.FailedVerifyRequest(**item)
             for item in data["historical_failed"]
@@ -302,6 +309,8 @@ def _collect_review_state(repo_root: Path) -> dict:
                 f"remediate failed review for {failed.request_path}@"
                 f"{failed.request_commit}"
             )
+    elif review_state.unverified_approvals:
+        next_action = next(i.message for i in advisories if i.kind == "admission_unverified")
     elif current is not None:
         next_action = (
             f"{current.reviewer_member} reviews the exact committed request"

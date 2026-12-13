@@ -58,6 +58,7 @@ def test_request_scope_does_not_reuse_failures_or_survive_exceptions(tmp_path, m
 
 import compact_pair_loop as pair
 from formal_review_support import (
+    CLAUDE_REVIEWER,
     add_report,
     add_request,
     commit,
@@ -538,10 +539,10 @@ def test_a_field_hidden_behind_a_non_lf_break_is_refused(tmp_path, separator: st
     head = _reviewed_change(root, base)
     request_path, request_commit = add_request(root, base, head)
     body = report_body(request_path, request_commit).replace(
-        "Reviewer model: claude-sonnet-5\n", ""
+        f"Reviewer model: {CLAUDE_REVIEWER}\n", ""
     ).replace(
         "The reviewed range is acceptable.",
-        f"The reviewed range is acceptable.{separator}Reviewer model: claude-sonnet-5",
+        f"The reviewed range is acceptable.{separator}Reviewer model: {CLAUDE_REVIEWER}",
     )
     path, text = event("2026-09-02T10-01-00Z", "claude", "codex", "verification-report", body)
     with pytest.raises(pair.CompactPairError, match="forbidden character"):
@@ -566,7 +567,7 @@ def test_field_lines_quoted_in_findings_bind_nothing(tmp_path) -> None:
     report = pair._parse_report_bytes(root, path, text.encode("utf-8"))
     assert report.verdict == "FAIL"
     assert report.supersedes is None
-    assert report.reviewer_model == "claude-sonnet-5"
+    assert report.reviewer_model == CLAUDE_REVIEWER
     assert "VERDICT: GO" in report.findings
 
 
@@ -589,8 +590,8 @@ def test_header_fields_after_the_first_section_are_missing_not_bound(tmp_path) -
     head = _reviewed_change(root, base)
     request_path, request_commit = add_request(root, base, head)
     body = report_body(request_path, request_commit).replace(
-        "Reviewer model: claude-sonnet-5\n", ""
-    ) + "\nReviewer model: claude-sonnet-5"
+        f"Reviewer model: {CLAUDE_REVIEWER}\n", ""
+    ) + f"\nReviewer model: {CLAUDE_REVIEWER}"
     path, text = event("2026-09-02T10-01-00Z", "claude", "codex", "verification-report", body)
     with pytest.raises(pair.CompactPairError, match="Reviewer model"):
         pair._parse_report_bytes(root, path, text.encode("utf-8"))
@@ -803,10 +804,12 @@ def test_review_commands_name_themselves_in_usage(entry, command: str, required:
 
 
 def _retire(monkeypatch, *models: str) -> None:
+    """Simulate a rotation: the IDs leave the author list and join the reviewer exclusion list."""
+
     import codex_protocol_model as model
 
     monkeypatch.setattr(
-        model, "CURRENT_REVIEWER_MODEL_IDS", model.CURRENT_REVIEWER_MODEL_IDS - set(models)
+        model, "RETIRED_REVIEWER_IDS", model.RETIRED_REVIEWER_IDS | set(models)
     )
     monkeypatch.setattr(
         model, "CURRENT_AUTHOR_MODEL_IDS", model.CURRENT_AUTHOR_MODEL_IDS - set(models)
@@ -819,7 +822,7 @@ def test_retiring_models_leaves_published_structure_valid(tmp_path, monkeypatch)
     head = _reviewed_change(root, base)
     request_path, request_commit = add_request(root, base, head)
     report_path, report_commit = add_report(root, request_path, request_commit)
-    _retire(monkeypatch, "gpt-5.6-sol", "claude-sonnet-5")
+    _retire(monkeypatch, "gpt-5.6-sol", CLAUDE_REVIEWER)
     report = pair.parse_verification_report(root, report_path)
 
     with pytest.raises(pair.CompactPairError, match="Author model is not currently admitted"):
@@ -846,7 +849,7 @@ def test_structural_validation_still_requires_registered_independent_families(
     request_path, request_commit = add_request(root, base, head)
     for reviewer_model, expected in (
         ("gpt-5.6-terra", "reviewer model family does not match reviewer member"),
-        ("future-model", "different registered model families"),
+        ("future-model", "different admitted model families"),
     ):
         path, text = event(
             "2026-09-02T10-01-00Z", "claude", "codex", "verification-report",
@@ -885,6 +888,8 @@ def test_a_fail_from_a_retired_reviewer_model_stays_supersedable(tmp_path, monke
         root, request2, request2_commit, stamp="2026-09-02T10-03-00Z",
         supersedes=f"{fail_path}@{fail_commit}",
     )
+    # claude-sonnet-4-6 is already on the exclusion list in config; retiring it
+    # as an author too must not freeze the FAIL its remediation supersedes.
     _retire(monkeypatch, "claude-sonnet-4-6")
     assert pair.validate_report(root, pair.parse_verification_report(root, report2)) == []
 
@@ -905,3 +910,20 @@ def test_an_empty_finding_refs_section_is_not_a_violation(tmp_path) -> None:
     path, text = event("2026-09-02T10-01-00Z", "claude", "codex", "verification-report", prose)
     violations = pair.new_artifact_violations(root, path, text.encode("utf-8"))
     assert violations == ["Finding Refs accepts only bullet entries"]
+
+
+def test_author_rotation_keeps_old_fail_and_separates_cached_eligibility(tmp_path, monkeypatch):
+    import codex_protocol_model as model
+
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    git(root, "config", "core.autocrlf", "false")
+    head = _reviewed_change(root, base)
+    request, trigger = add_request(root, base, head, author_model="gpt-5.6-sol")
+    path, report_commit = add_report(root, request, trigger, verdict="FAIL")
+    report = pair.parse_verification_report(root, path)
+    monkeypatch.setattr(model, "CURRENT_AUTHOR_MODEL_IDS", model.CURRENT_AUTHOR_MODEL_IDS - {"gpt-5.6-sol"})
+    with pair.request_read_scope():
+        assert not pair.validate_published_report(root, report, report_commit, current_admission=False)
+        with pytest.raises(pair.CompactPairError, match="Author model is not currently admitted"):
+            pair.parse_verify_request(root, request, trigger)

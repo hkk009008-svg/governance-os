@@ -156,6 +156,14 @@ def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
 
 
 def _read_regular(root: Path, path: str) -> bytes:
+    """Exact bytes of one bounded regular artifact, refusing links on every platform.
+
+    ``safe_io`` opens with ``O_BINARY`` so the size and bytes compared are the
+    committed ones (no CRLF translation on Windows) and with ``O_NOFOLLOW``;
+    it refuses a linked parent or a Windows reparse point and requires the
+    file to keep its identity and size while it is read.
+    """
+
     try:
         return safe_io.read_regular_bytes(root, path, max_bytes=MAX_EVENT_BYTES)
     except safe_io.SafeIOError as exc:
@@ -343,7 +351,7 @@ def parse_verify_request_structure(
     ).decode("utf-8", "strict").splitlines()
     if changed != [f"A\t{path}"]:
         raise CompactPairError("verify-request must be added by its trigger commit")
-    raw = _git(root, "show", f"{trigger}:{path}")
+    raw = _git(root, "cat-file", "blob", f"{trigger}:{path}")
     return _parse_request_bytes(root, path, raw, trigger)
 
 
@@ -358,13 +366,14 @@ def parse_verify_request(
 
     With ``current_admission=False`` the author model need not be admitted
     today; every structural and placement rule still applies. Only requests
-    that passed structure and placement are cached, and a cached read is
-    handed to a caller that needs current admission only after the author
-    model's admission is checked again.
+    that passed structure and placement are cached, the admission mode is
+    part of the cache key, and a cached read is handed to a caller that needs
+    current admission only after the author model's admission is checked
+    again.
     """
 
     root = root.resolve()
-    key = (root, str(request_path), trigger_commit)
+    key = (root, str(request_path), trigger_commit, current_admission)
     reads = _request_reads.get()
     if reads is not None and key in reads:
         cached = reads[key]
@@ -395,6 +404,15 @@ def parse_verify_request(
     if reads is not None:
         reads[key] = request
     return request
+
+
+def parse_verify_request_candidate(
+    root: Path, candidate_path: str | os.PathLike[str], final_path: str | os.PathLike[str]
+) -> VerifyRequest:
+    root = root.resolve()
+    candidate = _repo_path(root, candidate_path)
+    final = _repo_path(root, final_path)
+    return _parse_request_bytes(root, final, _read_regular(root, candidate), "")
 
 
 def _object_exists(root: Path, commit: str, path: str) -> bool:
@@ -666,6 +684,15 @@ def parse_verification_report_committed_bytes(
     return _parse_report_bytes(root, _repo_path(root, report_path), raw)
 
 
+def parse_verification_report_candidate(
+    root: Path, candidate_path: str | os.PathLike[str], final_path: str | os.PathLike[str]
+) -> VerificationReport:
+    root = root.resolve()
+    candidate = _repo_path(root, candidate_path)
+    final = _repo_path(root, final_path)
+    return _parse_report_bytes(root, final, _read_regular(root, candidate))
+
+
 def request_for_report(
     root: Path, report: VerificationReport, *, current_admission: bool = True
 ) -> VerifyRequest:
@@ -692,25 +719,26 @@ def _basic_report_violations(
         violations.append("report publisher is not the requested reviewer")
     if report_match.group("recipient") not in {request.author_member, "all"}:
         violations.append("report recipient does not match request author")
-    if current_admission and not codex_protocol_model.model_is_current_reviewer(
-        report.reviewer_model
-    ):
-        violations.append("Reviewer model is not currently admitted")
+    if current_admission:
+        if not codex_protocol_model.reviewer_id_is_eligible(report.reviewer_model):
+            violations.append("Use an eligible exact frontier ID from the running reviewer session")
+        elif report.verdict in ADMITTING_VERDICTS:
+            problem = codex_protocol_model.selection_problem(
+                report.reviewer_model, Path(report.path).name[:10], report.evidence
+            )
+            if problem:
+                violations.append(problem)
+    elif not codex_protocol_model.model_is_historical_reviewer(report.reviewer_model):
+        violations.append("Reviewer model has no review history in policy")
     if not codex_protocol_model.model_family_matches_member(
         report.reviewer_model, report.reviewer_member
     ):
         violations.append("reviewer model family does not match reviewer member")
     profile = codex_protocol_model.review_profile_for(request.risk_class)
-    if profile.requires_different_model:
-        if current_admission:
-            if not codex_protocol_model.models_are_current_review_pair(
-                request.author_model, report.reviewer_model
-            ):
-                violations.append("author and reviewer must use different admitted model families")
-        elif not codex_protocol_model.models_are_independent(
-            request.author_model, report.reviewer_model
-        ):
-            violations.append("author and reviewer must use different registered model families")
+    if profile.requires_different_model and not codex_protocol_model.models_are_independent(
+        request.author_model, report.reviewer_model
+    ):
+        violations.append("author and reviewer must use different admitted model families")
     if profile.requires_abuse_class_assessment:
         if not request.abuse_class_assessment:
             violations.append("high-risk-control request lacks Abuse Class Assessment")
@@ -745,7 +773,7 @@ def _load_report_at_introduction(
     ).decode("utf-8", "strict").splitlines()
     if changed != [f"A\t{path}"]:
         raise CompactPairError("Supersedes must name the report introduction commit")
-    report = _parse_report_bytes(root, path, _git(root, "show", f"{commit}:{path}"))
+    report = _parse_report_bytes(root, path, _git(root, "cat-file", "blob", f"{commit}:{path}"))
     # The superseded verdict is history: judge its structure, not whether its
     # models are admitted today, or retiring a model would freeze a FAIL that
     # a currently admitted remediation report should retire.
@@ -799,10 +827,13 @@ def validate_report(
 ) -> list[str]:
     """Report and request rules; ``current_admission=False`` judges structure only.
 
-    Use the default to decide whether a verdict may admit now. Use False to
-    decide whether a published verdict exists at all (a FAIL keeps blocking,
-    and stays supersedable, after its models are retired): every structural
-    binding and an independent registered model pair are still required.
+    Use the default to decide whether a verdict may admit now: the reviewer
+    ID must be eligible and an admitting verdict must carry its Frontier
+    selection evidence. Use False to decide whether a published verdict
+    exists at all (a FAIL keeps blocking, and stays supersedable, after its
+    models are retired): every structural binding, a reviewer ID with review
+    history in policy, and an independent registered model pair are still
+    required.
     """
 
     root = root.resolve()

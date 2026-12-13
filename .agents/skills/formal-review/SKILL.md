@@ -5,19 +5,35 @@ description: Use only for an independent GO, NITS, or FAIL review of one exact c
 
 # Formal review
 
-Routine work needs no role or mailbox artifact. Use this skill only when the
-risk class requires formal review and the desktop task directly assigns
-reviewer responsibility for the exact range.
+For routine changes, run focused tests. Use this workflow when the
+[risk class](../../../docs/protocol/agents/risk-classes.md) calls for a
+verdict and the desktop task directly assigns the independent reviewer.
 
-Read the bound request from its committed path. Inspect the actual diff,
-reproduce material evidence, and attack the request's abuse classes when the
-risk is high. Do not edit the reviewed range.
+1. Read the committed request. Check the diff and reproduce the material
+   evidence. For high-risk controls, assess the stated abuse classes and
+   use a different model family. Keep the reviewed range unchanged.
+2. Check the [OpenAI](https://developers.openai.com/api/docs/models) or
+   [Claude](https://platform.claude.com/docs/en/models/overview) catalog,
+   account availability and results relevant to this task. Use the strongest
+   available frontier model. Confirm the actual session ID and effort. Leave
+   the review open if you cannot verify the choice. Never relabel a session.
+3. Check out the request commit and use `bin/pipeline review accept` once:
+   it publishes exactly one GO, NITS or FAIL bound to the request path and
+   commit, and commits the report directly after the request. Record the
+   actual reviewer model, verdict, findings and executed evidence. For GO or
+   NITS include the [one selection line](verification-report-format.md) in
+   the same Evidence section. Use the report's UTC date. High-risk reports
+   also bind the request's abuse assessment with
+   `Abuse Class Assessment: bound-to-request`. A FAIL remains visible until
+   superseded.
 
-Check out the request commit and publish exactly one GO, NITS, or FAIL with
-`bin/pipeline review accept`, which binds the request path and commit and
-commits the report directly after it. Give the actual reviewer model,
-findings, and executed evidence; high-risk reports carry
-`Abuse Class Assessment: bound-to-request`.
+A new version in an eligible family needs no configuration edit. The
+validator checks the declaration and the review chain. The reviewer checks
+the live catalog and the session. Preserve earlier verdicts.
 
-A verdict grants no push, merge, release, spend, destructive, or live-data
-authority.
+Review changes to these rules with the previously trusted validator and
+its eligible reviewer. From that checkout run `bin/pipeline review accept`
+with `--repo-root <candidate-checkout>`. Record any transition mismatch.
+A candidate cannot authorize itself.
+
+A verdict grants no push, merge, release, spend, destructive or live-data authority.

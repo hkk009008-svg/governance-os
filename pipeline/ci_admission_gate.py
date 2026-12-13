@@ -13,8 +13,9 @@ committed review at all. This gate closes exactly that gap and nothing more:
   2. List the commits in that range that touch an authority surface.
   3. Reject changes to already-published formal artifacts, even in mailbox-only
      ranges. Requests and reports are append-only; supersession retains originals.
-     Otherwise, if there are no authority changes, ordinary and material work keeps its
-     existing proportionate verification; this gate adds no ceremony to it.
+     Validate incoming formal reports even in a report-only range. Only the
+     current frontier choice can grant approval. Prior FAILs still block until
+     properly superseded. Ordinary work without a report is unaffected.
   4. Otherwise require every such commit to be covered by a committed,
      structurally valid verification-report at HEAD whose verdict is GO or
      NITS and whose bound request declares `high-risk-control`. Validation is
@@ -25,11 +26,13 @@ committed review at all. This gate closes exactly that gap and nothing more:
      parent already contained by Reviewed head.
      A current FAIL blocks until superseded; valid remediation carries the
      failed report's reviewed range forward instead of orphaning it.
-     Whether a report exists and blocks is judged by structure alone, so
-     retiring its model from config/model-families.toml cannot erase a FAIL;
-     only a GO or NITS must also pass today's model admission. A canonical
-     report in the range that is not structurally valid blocks: its verdict
-     cannot be read, so it is never guessed.
+     Whether a FAIL exists and blocks is judged by structure alone, so
+     retiring its model from config/model-families.toml cannot erase it;
+     only a GO or NITS must also pass today's reviewer selection. A canonical
+     report newly introduced in the range that fails its rules blocks: its
+     verdict cannot be trusted, so it is never guessed. A report whose
+     introduction commit is already reachable from the integration base is
+     history: it is checked structurally and neither admits nor blocks here.
      Repository bytes cannot attest which provider actually executed a review;
      protected external review identity/rules remain a separate requirement.
 
@@ -217,8 +220,9 @@ class Outcome:
 def _git_bytes(root: Path, *args: str, input_data: bytes | None = None) -> bytes:
     """Git's exact output bytes: artifact blobs and NUL-separated path lists.
 
-    A timeout is not an AdmissionError. Callers read some AdmissionErrors as
-    "this path is absent", and a hung read must never pass for that.
+    A failed command is an AdmissionError, which ends the evaluation. A
+    timeout is not one: it names no fact about the range, so it reaches
+    ``main`` as its own environment error.
     """
 
     result = git_runner.run_git(root, args, mode="authority", input_data=input_data)
@@ -228,69 +232,17 @@ def _git_bytes(root: Path, *args: str, input_data: bytes | None = None) -> bytes
     return result.stdout
 
 
-def _blob_at(root: Path, commit: str, path: str) -> bytes | None:
-    """The file bytes at ``commit:path``, or None when the commit has none.
+def _blob(root: Path, commit: str, path: str) -> bytes:
+    """The exact committed bytes at ``commit:path``.
 
-    A path with no entry at ``commit`` is absent, and so is a submodule
-    (gitlink) entry, which holds no file: the caller then reads the base copy.
-    A failed read, an entry whose object this clone lacks, and any other entry
-    that names something but a blob raise, so they can never pass for an
-    absent report, as a failed ``git show`` did.
+    Formal paths are append-only, so a missing or unreadable blob (a deleted
+    entry, a gitlink, a lost object, a damaged clone) is an error, never
+    evidence that the report can be ignored or that a base copy may stand in.
+    No text decoding by this process or by Git's locale sits between the
+    bytes and the rules that read them.
     """
 
-    if "\n" in path or "\r" in path:
-        # cat-file reads one name per line and drops a trailing CR.
-        raise AdmissionError(f"cannot read a path with a line break: {_shown(path)}")
-    name = f"{commit}:{path}".encode("utf-8", "surrogateescape")
-    answer = _git_bytes(root, "cat-file", "--batch", input_data=name + b"\n")
-    header, separator, rest = answer.partition(b"\n")
-    if header == name + b" missing":
-        # cat-file also says "missing" for an entry whose object this clone
-        # lacks (a damaged object store), and Git before 2.51 for a gitlink,
-        # so the commit's own listing decides.
-        mode = _entry_mode(root, commit, path)
-        if mode is None or mode == b"160000":
-            return None
-        raise AdmissionError(
-            f"{_shown(path)} at {commit} names an object this repository does not have"
-        )
-    words = header.split(b" ")
-    if len(words) == 2 and words[1] == b"submodule":
-        return None  # a gitlink to a commit this repository lacks
-    if len(words) != 3 or not separator or not words[2].isdigit():
-        raise AdmissionError(f"git cat-file gave no object for {_shown(path)} at {commit}")
-    size = int(words[2])
-    if rest[size:] != b"\n":
-        raise AdmissionError(f"git cat-file returned a truncated {_shown(path)} at {commit}")
-    if words[1] == b"commit" and _entry_mode(root, commit, path) == b"160000":
-        return None
-    if words[1] != b"blob":
-        raise AdmissionError(f"{_shown(path)} at {commit} is a {words[1].decode('ascii', 'replace')}, not a file")
-    return rest[:size]
-
-
-def _entry_mode(root: Path, commit: str, path: str) -> bytes | None:
-    """The mode of the tree entry named exactly ``path`` at ``commit``, or None.
-
-    Git rewrites a pathspec (a backslash on Windows, ".", ".." and empty
-    segments), and an argument cannot carry bytes that are not UTF-8, so such
-    a name is refused rather than looked up as another one.
-    """
-
-    if (
-        "\\" in path
-        or any(part in ("", ".", "..") for part in path.split("/"))
-        or any("\ud800" <= char <= "\udfff" for char in path)
-    ):
-        raise AdmissionError(f"cannot confirm what {_shown(path)} names at {commit}")
-    listing = _git_bytes(
-        root, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", path
-    )
-    for record in listing.split(b"\0"):
-        meta, tab, entry = record.partition(b"\t")
-        if tab and entry == path.encode("utf-8"):
-            return meta.split(b" ", 1)[0]
-    return None
+    return _git_bytes(root, "cat-file", "blob", f"{commit}:{path}")
 
 
 _C_ESCAPES = {
@@ -543,7 +495,7 @@ def _artifact_changes(root: Path, base: str, head: str) -> tuple[list[str], list
 def _known_kinds_at(root: Path, head: str) -> frozenset[str]:
     """Read the candidate commit's kind registry, never checkout bytes."""
 
-    text = _git(root, "show", f"{head}:coordination/mailbox/kinds.txt")
+    text = _git(root, "cat-file", "blob", f"{head}:coordination/mailbox/kinds.txt")
     kinds = frozenset(
         line.strip()
         for line in text.splitlines()
@@ -571,11 +523,16 @@ def _validate_current_envelope(raw: bytes, path: str, kinds: frozenset[str]) -> 
         raise pair.CompactPairError(problem)
 
 
-def _reject_report(outcome: Outcome, path: str, reason: str) -> None:
-    """A report that cannot be validated never admits; a canonical one blocks."""
+def _reject_report(outcome: Outcome, path: str, reason: str, *, historical: bool) -> None:
+    """A report that fails its rules never admits; a canonical new one blocks.
+
+    A report already reachable from the integration base is history: it is
+    skipped here and left to the integration branch's own checks, so a rule
+    adopted later (a retired model, a new evidence line) cannot re-open it.
+    """
 
     outcome.skipped_reports.append((path, reason))
-    if pair.REPORT_RE.fullmatch(path):
+    if not historical and pair.REPORT_RE.fullmatch(path):
         outcome.invalid_reports.append((path, reason))
 
 
@@ -682,71 +639,61 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
     if outcome.artifact_mutations or outcome.case_collisions:
         return outcome
     outcome.authority_commits = authority_commits(root, base, head)
-    if not outcome.authority_commits:
+    # A report-only range can still introduce a new formal verdict.
+    if not outcome.authority_commits and not any(pair.REPORT_RE.fullmatch(p) for p in touched_events):
         return outcome
 
     kinds = _known_kinds_at(root, head)
     parsed: dict[str, tuple[pair.VerificationReport, pair.VerifyRequest]] = {}
     introductions: dict[str, str] = {}
-    carried_from_base: set[str] = set()
     for path in (item for item in touched_events if item.endswith(_REPORT_SUFFIX)):
         introduction = _introduction_commit(root, head, path)
-        raw = _blob_at(root, head, path)
-        if raw is None:
-            # Retiring history is allowed, but trusted-base verdicts still
-            # govern until a valid superseding report exists.
-            raw = _blob_at(root, base, path)
-            if raw is None:
-                outcome.skipped_reports.append(
-                    (path, "absent at integration base and candidate head")
-                )
-                continue
-            carried_from_base.add(path)
-        else:
-            if raw != _blob_at(root, introduction, path):
-                raise AdmissionError(f"immutable review artifact changed: {path}")
+        # A catch-up merge compares both parents. A report pulled in from
+        # the trusted base is history, even when that diff shows an addition.
+        historical = _is_ancestor(root, introduction, base)
+        # All listed formal paths are append-only. A missing or unreadable
+        # blob is an error, never evidence that the report can be ignored.
+        raw = _blob(root, head, path)
+        if raw != _blob(root, introduction, path):
+            raise AdmissionError(f"immutable review artifact changed: {_shown(path)}")
         try:
             _validate_current_envelope(raw, path, kinds)
             report = pair.parse_verification_report_committed_bytes(root, path, raw)
         except pair.CompactPairError as exc:
-            _reject_report(outcome, path, f"unparseable: {exc}")
+            _reject_report(outcome, path, f"unparseable: {exc}", historical=historical)
             continue
         # Trusted PR admission deliberately keeps the checkout at the base and
         # reads the fetched candidate by explicit SHA. Supersession ancestry
         # must use that same candidate history, not the checkout's literal HEAD.
-        # Structure only here: whether a verdict exists, blocks, or can be
-        # superseded must not change when a model is later retired (D5).
+        # Only a new GO or NITS must pass today's reviewer selection. A FAIL,
+        # and every historical report, is judged by structure alone, so a model
+        # retired later never erases a FAIL or re-opens a landed report (D5).
         violations = pair.validate_published_report(
-            root, report, introduction, history_head=head, current_admission=False
+            root, report, introduction, history_head=head,
+            current_admission=not historical and report.verdict != "FAIL",
         )
         if violations:
-            _reject_report(outcome, path, "; ".join(violations))
+            _reject_report(outcome, path, "; ".join(violations), historical=historical)
             continue
-        try:
-            request = pair.request_for_report(root, report, current_admission=False)
-        except pair.CompactPairError as exc:
-            _reject_report(outcome, path, f"request binding invalid: {exc}")
+        if historical:
+            outcome.skipped_reports.append((path, "already in integration history"))
             continue
+        # The request was validated above, under the same admission rules.
+        request = pair.request_for_report(root, report, current_admission=report.verdict != "FAIL")
         parsed[path] = report, request
         introductions[path] = introduction
 
-    # Only an admitting verdict must also pass today's model admission, both
-    # to admit and to retire another verdict through Supersedes: a model the
-    # reviewer list does not admit must not override an admitted reviewer's
-    # FAIL. A FAIL's own Supersedes edge counts by structure, since it can only
-    # block more. check_coordination stays structural, so retiring a model
-    # never revives a historical FAIL on the integration branch.
-    not_current: dict[str, list[str]] = {
-        path: pair.validate_published_report(
-            root, report, introductions[path], history_head=head, current_admission=True
-        )
-        for path, (report, _request) in parsed.items()
-        if report.verdict in pair.ADMITTING_VERDICTS
-    }
+    # Every parsed report is new in the range and valid under its own rule, so
+    # only such a report can retire another verdict through Supersedes: a GO
+    # or NITS the current reviewer selection refuses is an invalid report
+    # above, never a supersession. A FAIL's own Supersedes edge counts by
+    # structure, since it can only block more. check_coordination stays
+    # structural, so retiring a model never revives a historical FAIL on the
+    # integration branch.
     superseded = {
         report.supersedes
-        for path, (report, _request) in parsed.items()
-        if report.supersedes and not not_current.get(path)
+        for report, _request in parsed.values()
+        if report.supersedes
     }
     reports_by_ref = {
         (path, introductions[path]): item for path, item in parsed.items()
@@ -768,13 +715,9 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
                     root, report, request, reports_by_ref
                 )
                 failed_commits &= outcome.authority_commits.keys()
-                if failed_commits or path in carried_from_base:
-                    outcome.blocking_failures.append((path, frozenset(failed_commits)))
-            continue
-        if not_current[path]:
-            outcome.skipped_reports.append(
-                (path, "not currently admitted: " + "; ".join(not_current[path]))
-            )
+                # New, active failures block even in a report-only range.
+                # A change of reviewer identity cannot retire a finding.
+                outcome.blocking_failures.append((path, frozenset(failed_commits)))
             continue
         if request.risk_class != pair.HIGH_RISK_CONTROL:
             outcome.skipped_reports.append(
@@ -835,7 +778,9 @@ def render(outcome: Outcome, *, verbose: bool = False) -> str:
         )
     if outcome.artifact_mutations or outcome.case_collisions:
         return "\n".join(lines)
-    if not outcome.authority_commits:
+    # A report-only range is admitted without a review requirement only when
+    # nothing in it blocks; an invalid report or an active FAIL is listed below.
+    if not outcome.authority_commits and outcome.admitted:
         lines.append(
             "  no authority-surface commits in range — admitted without review "
             "requirement (ordinary/material verification still applies)"

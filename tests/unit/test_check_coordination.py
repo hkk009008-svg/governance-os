@@ -7,6 +7,7 @@ import pytest
 import check_coordination as coordination
 import codex_protocol_model
 from formal_review_support import (
+    CLAUDE_REVIEWER,
     add_report,
     add_request,
     commit,
@@ -239,10 +240,17 @@ def test_uncommitted_request_is_visible_and_invalid(tmp_path) -> None:
 
 
 def _retire(monkeypatch, *models: str) -> None:
-    for name in ("CURRENT_AUTHOR_MODEL_IDS", "CURRENT_REVIEWER_MODEL_IDS"):
-        monkeypatch.setattr(
-            codex_protocol_model, name, getattr(codex_protocol_model, name) - set(models)
-        )
+    """Simulate a rotation: the IDs stop authoring and join the reviewer exclusion list."""
+    monkeypatch.setattr(
+        codex_protocol_model,
+        "CURRENT_AUTHOR_MODEL_IDS",
+        codex_protocol_model.CURRENT_AUTHOR_MODEL_IDS - set(models),
+    )
+    monkeypatch.setattr(
+        codex_protocol_model,
+        "RETIRED_REVIEWER_IDS",
+        codex_protocol_model.RETIRED_REVIEWER_IDS | set(models),
+    )
 
 
 def test_retiring_models_does_not_corrupt_published_state(tmp_path, monkeypatch) -> None:
@@ -250,10 +258,14 @@ def test_retiring_models_does_not_corrupt_published_state(tmp_path, monkeypatch)
     base = init_repo(root)
     head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
     request_path, request_commit = add_request(root, base, head)
-    add_report(root, request_path, request_commit)
-    _retire(monkeypatch, "gpt-5.6-sol", "claude-sonnet-5")
+    _report_path, report_commit = add_report(root, request_path, request_commit)
+    # Only the published history on the integration line is judged by
+    # structure alone; an approval still incoming must be eligible today.
+    git(root, "update-ref", "refs/remotes/origin/main", report_commit)
+    _retire(monkeypatch, "gpt-5.6-sol", CLAUDE_REVIEWER)
     state = coordination.inspect_verify_review_state(root)
     assert (state.pending, state.failed, state.problem) == ((), (), None)
+    assert state.unverified_approvals == ()
     assert coordination.run(root / "coordination") == []
 
 
@@ -263,9 +275,9 @@ def test_a_fail_by_a_retired_reviewer_model_stays_visible(tmp_path, monkeypatch)
     head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
     request_path, request_commit = add_request(root, base, head)
     fail_path, _ = add_report(
-        root, request_path, request_commit, verdict="FAIL", reviewer_model="claude-sonnet-4-6"
+        root, request_path, request_commit, verdict="FAIL", reviewer_model=CLAUDE_REVIEWER
     )
-    _retire(monkeypatch, "claude-sonnet-4-6")
+    _retire(monkeypatch, CLAUDE_REVIEWER)
     state = coordination.inspect_verify_review_state(root)
     assert state.problem is None
     assert [item.report_path for item in state.failed] == [fail_path]
@@ -310,3 +322,70 @@ def test_cli_names_itself_and_refuses_both_locations(tmp_path, capsys) -> None:
         coordination.main(["--repo-root", str(tmp_path), "--root", str(tmp_path)])
     assert raised.value.code == 2
     assert "bin/pipeline check coordination: error:" in capsys.readouterr().err
+
+
+def test_stale_supersession_cannot_clear_an_open_fail(tmp_path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    git(root, "config", "core.autocrlf", "false")
+    first = commit(root, {"pipeline/control.py": "initial"}, "candidate")
+    request, trigger = add_request(root, base, first)
+    fail, original = add_report(root, request, trigger, verdict="FAIL", reviewer_model="claude-opus-5")
+    fix = commit(root, {"pipeline/control.py": "corrected"}, "fix")
+    second, publish = add_request(root, first, fix, stamp="2026-09-02T10-02-00Z")
+    path, stale = add_report(
+        root, second, publish, stamp="2026-09-02T10-03-00Z",
+        supersedes=f"{fail}@{original}", reviewer_model="claude-opus-5",
+    )
+    # Only the published history on the integration line is historical.
+    git(root, "update-ref", "refs/remotes/origin/main", original)
+    state = coordination.inspect_verify_review_state(root)
+    assert [item.report_path for item in state.failed] == [fail]
+    assert [item.path for item in state.pending] == [second]
+    assert "frontier ID" in (state.problem or "")
+    assert "different admitted model families" not in state.problem
+    # Advancing the integration reference leaves HEAD and the report bytes unchanged.
+    git(root, "update-ref", "refs/remotes/origin/main", stale)
+    historical = coordination.inspect_verify_review_state(root)
+    assert not historical.pending and not historical.failed and historical.problem is None
+
+
+def test_retired_approval_without_integration_ref_is_unverified(tmp_path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    git(root, "config", "core.autocrlf", "false")
+    git(root, "branch", "-M", "isolated")
+    head = commit(root, {"pipeline/control.py": "example"}, "change")
+    request, trigger = add_request(root, base, head)
+    path, _ = add_report(root, request, trigger, reviewer_model="claude-opus-5")
+    state = coordination.inspect_verify_review_state(root)
+    issues = coordination.run(root / "coordination", review_state=state)
+    assert not state.problem
+    assert any(i.kind == "admission_unverified" and path in i.message for i in issues)
+
+
+def test_only_trusted_predecessor_can_admit_a_policy_transition(tmp_path) -> None:
+    import ci_admission_gate as gate
+
+    root = tmp_path / "repo"
+    init_repo(root)
+    git(root, "config", "core.autocrlf", "false")
+    policy = "config/model-families.toml"
+    previous = '[review_admission]\nactive_reviewer_models = ["claude-fable-5-1"]\n'
+    base = commit(root, {policy: previous}, "previous reviewer policy")
+    git(root, "update-ref", "refs/remotes/origin/main", base)
+    head = commit(root, {policy: "[review_admission]\n"}, "replace reviewer policy")
+    request, trigger = add_request(root, base, head)
+    path, tip = add_report(root, request, trigger, reviewer_model="claude-fable-5-1")
+    state = coordination.inspect_verify_review_state(root)
+    assert state.problem is None and state.unverified_approvals == (path,)
+    issues = coordination.run(root / "coordination", review_state=state)
+    assert [(i.kind, i.severity) for i in issues] == [("admission_unverified", "ADVISORY")]
+    # The dashboard cannot issue an approval on the candidate's own authority.
+    assert not gate.evaluate(root, base, tip).admitted
+
+    git(root, "checkout", "-qb", "unlisted-reviewer", trigger)
+    add_report(root, request, trigger, reviewer_model="claude-opus-5")
+    rejected = coordination.inspect_verify_review_state(root)
+    assert "frontier ID" in (rejected.problem or "")
+    assert not rejected.unverified_approvals

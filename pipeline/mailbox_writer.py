@@ -51,6 +51,8 @@ def writer_fence(repo_root: Path | str) -> Iterator[None]:
     """Serialize writers on one lock file in the Git common directory.
 
     Linked worktrees share the common directory, so they share the lock.
+    The lock is safe_io's, so this module needs no POSIX-only import and
+    read-only admission can import it on Windows too.
     """
 
     root = Path(repo_root).resolve(strict=True)

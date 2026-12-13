@@ -10,6 +10,7 @@ import pytest
 
 import ci_admission_gate as gate
 from formal_review_support import (
+    CLAUDE_REVIEWER,
     add_report,
     add_request,
     commit,
@@ -632,11 +633,13 @@ def test_deleted_trusted_base_fail_remains_blocking_outside_its_range(tmp_path) 
     assert any(failed_report in item for item in outcome.artifact_mutations)
 
 
-def test_base_fail_still_blocks_when_the_range_hides_it_behind_a_gitlink(tmp_path) -> None:
+def test_a_gitlink_at_a_base_fail_path_is_an_environment_error_not_an_absent_report(
+    tmp_path,
+) -> None:
     # A branch forked before the FAIL landed adds a gitlink at the report's
-    # path. That is an addition, not a mutation, and `git show` cannot read a
-    # gitlink, so the gate reads the base copy: the base FAIL must still block
-    # although none of the commits it covers lies in this range.
+    # path. That is an addition, not a mutation, and a gitlink holds no file.
+    # Formal paths are append-only, so the unreadable blob ends the evaluation
+    # instead of passing for an absent report or a retired base verdict.
     root = tmp_path / "repo"
     base = init_repo(root)
     candidate = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
@@ -646,10 +649,8 @@ def test_base_fail_still_blocks_when_the_range_hides_it_behind_a_gitlink(tmp_pat
     git(root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},{report}")
     git(root, "commit", "-qm", "gitlink at the report path")
     head = commit(root, {"pipeline/other.py": "x = 1\n"}, "authority change")
-    outcome = gate.evaluate(root, report_commit, head)
-    assert outcome.artifact_mutations == [], gate.render(outcome)
-    assert outcome.blocking_failures == [(report, frozenset())]
-    assert not outcome.admitted
+    with pytest.raises(gate.AdmissionError):
+        gate.evaluate(root, report_commit, head)
 
 
 def test_a_report_from_outside_the_formal_reviewers_is_never_parsed(tmp_path) -> None:
@@ -754,18 +755,24 @@ def test_clean_merge_does_not_inherit_from_unreviewed_first_parent(tmp_path) -> 
 
 
 def _retire(monkeypatch, *models: str) -> None:
-    """Remove models from today's admission lists, as a config edit on main would."""
+    """Exclude models from today's admission, as a config edit on main would.
+
+    A reviewer joins the exclusion list and an author leaves the active list;
+    a registered ID stays readable in the verdicts it already signed.
+    """
     import codex_protocol_model as model
 
     monkeypatch.setattr(
-        model, "CURRENT_REVIEWER_MODEL_IDS", model.CURRENT_REVIEWER_MODEL_IDS - set(models)
+        model, "RETIRED_REVIEWER_IDS", model.RETIRED_REVIEWER_IDS | frozenset(models)
     )
     monkeypatch.setattr(
-        model, "CURRENT_AUTHOR_MODEL_IDS", model.CURRENT_AUTHOR_MODEL_IDS - set(models)
+        model, "CURRENT_AUTHOR_MODEL_IDS", model.CURRENT_AUTHOR_MODEL_IDS - frozenset(models)
     )
 
 
-def _fail_beside_sibling_go(root: Path, *, fail_model: str, fail_verdict: str = "FAIL"):
+def _fail_beside_sibling_go(
+    root: Path, *, fail_model: str = CLAUDE_REVIEWER, fail_verdict: str = "FAIL"
+):
     base = init_repo(root)
     candidate = commit(root, {"pipeline/control.py": "bad\n"}, "candidate")
     request, request_commit = add_request(root, base, candidate)
@@ -779,12 +786,10 @@ def _fail_beside_sibling_go(root: Path, *, fail_model: str, fail_verdict: str = 
 
 
 def test_control_sibling_go_admits_when_the_other_report_is_a_go(tmp_path) -> None:
-    # Known positive for the two tests below: the same layout admits when
-    # nothing is wrong, so their refusals come from the defect they plant.
+    # Known positive for the tests below: the same layout admits when nothing
+    # is wrong, so their refusals come from the defect they plant.
     root = tmp_path / "repo"
-    base, _first, head = _fail_beside_sibling_go(
-        root, fail_model="claude-opus-5", fail_verdict="GO"
-    )
+    base, _first, head = _fail_beside_sibling_go(root, fail_verdict="GO")
     outcome = gate.evaluate(root, base, head)
     assert outcome.admitted, gate.render(outcome)
 
@@ -799,6 +804,7 @@ def test_fail_keeps_blocking_after_its_model_is_retired(tmp_path, monkeypatch, r
     # Retiring the author also stops the sibling GO from admitting; the FAIL
     # must still be reported as the active blocker rather than vanish.
     assert [path for path, _commits in outcome.blocking_failures] == [fail]
+    assert fail not in {path for path, _reason in outcome.invalid_reports}
 
 
 def test_remediation_still_supersedes_a_fail_whose_reviewer_was_retired(
@@ -822,7 +828,7 @@ def test_remediation_still_supersedes_a_fail_whose_reviewer_was_retired(
     assert outcome.admitted, gate.render(outcome)
 
 
-def _fail_with_sibling_go_and_flip(root: Path):
+def _fail_with_sibling_go_and_flip(root: Path, *, flip_model: str = CLAUDE_REVIEWER):
     """A FAIL, a sibling GO without Supersedes, and a GO that supersedes the FAIL."""
     base = init_repo(root)
     candidate = commit(root, {"pipeline/control.py": "bad\n"}, "candidate")
@@ -834,7 +840,7 @@ def _fail_with_sibling_go_and_flip(root: Path):
     git(root, "checkout", "-qb", "flip", request_commit)
     flip, flip_commit = add_report(
         root, request, request_commit, stamp="2026-09-02T10-03-00Z",
-        reviewer_model="claude-opus-5", supersedes=f"{fail}@{fail_commit}",
+        reviewer_model=flip_model, supersedes=f"{fail}@{fail_commit}",
     )
     git(root, "checkout", "-q", "second-opinion")
     git(root, "merge", "-q", "--no-ff", flip_commit, "-m", "flip the FAIL")
@@ -843,7 +849,7 @@ def _fail_with_sibling_go_and_flip(root: Path):
 
 def test_control_a_current_superseding_go_retires_the_fail(tmp_path) -> None:
     # Known positive for the test below: the same layout admits when the
-    # superseding report is currently admitted.
+    # superseding report comes from an eligible reviewer.
     root = tmp_path / "repo"
     base, _fail, _flip, head = _fail_with_sibling_go_and_flip(root)
     outcome = gate.evaluate(root, base, head)
@@ -852,13 +858,15 @@ def test_control_a_current_superseding_go_retires_the_fail(tmp_path) -> None:
 
 def test_a_go_that_is_not_currently_admitted_cannot_retire_a_fail(tmp_path, monkeypatch) -> None:
     root = tmp_path / "repo"
-    base, fail, flip, head = _fail_with_sibling_go_and_flip(root)
+    base, fail, flip, head = _fail_with_sibling_go_and_flip(root, flip_model="claude-opus-5")
     _retire(monkeypatch, "claude-opus-5")
     outcome = gate.evaluate(root, base, head)
     assert not outcome.admitted, gate.render(outcome)
+    # The refused GO is an invalid report, not a supersession: the FAIL it
+    # named stays the active blocker.
     assert [path for path, _commits in outcome.blocking_failures] == [fail]
-    reasons = [reason for path, reason in outcome.skipped_reports if path == flip]
-    assert len(reasons) == 1 and reasons[0].startswith("not currently admitted: ")
+    assert [path for path, _reason in outcome.invalid_reports] == [flip]
+    assert all("frontier ID" in reason for _path, reason in outcome.invalid_reports)
 
 
 def _fail_superseded_by_fail(root: Path):
@@ -924,12 +932,11 @@ def test_a_git_error_reading_a_report_is_not_an_absent_report(tmp_path, monkeypa
     root = tmp_path / "repo"
     base, fail, head = _fail_beside_sibling_go(root, fail_model="claude-opus-5")
     real = gate._git_bytes
-    faults: list[bytes] = []
+    faults: list[tuple[str, ...]] = []
 
     def fail_report_unreadable(root_, *args, **kwargs):
-        data = kwargs.get("input_data") or b""
-        if args[:1] == ("cat-file",) and data.endswith(f":{fail}\n".encode()):
-            faults.append(data)
+        if args[:2] == ("cat-file", "blob") and args[2].endswith(f":{fail}"):
+            faults.append(args)
             raise gate.AdmissionError("simulated object read failure")
         return real(root_, *args, **kwargs)
 
@@ -950,83 +957,16 @@ def test_a_report_path_too_long_for_a_windows_argument_is_still_read(tmp_path) -
     assert [path for path, _commits in outcome.blocking_failures] == [fail]
 
 
-def test_blob_reader_tells_a_missing_path_and_a_submodule_from_a_file(tmp_path) -> None:
-    # A gitlink holds no file whether or not its commit is in this repository
-    # (see test_base_fail_still_blocks_when_the_range_hides_it_behind_a_gitlink).
-    root = tmp_path / "repo"
-    init_repo(root)
-    first = commit(root, {"a b.md": "hello\n"}, "file")
-    git(root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},sub")
-    git(root, "update-index", "--add", "--cacheinfo", f"160000,{first},own")
-    git(root, "commit", "-q", "-m", "submodules")
-    head = git(root, "rev-parse", "HEAD")
-    assert gate._blob_at(root, head, "a b.md") == b"hello\n"
-    assert gate._blob_at(root, head, "absent.md") is None
-    assert gate._blob_at(root, head, "sub") is None
-    assert gate._blob_at(root, head, "own") is None
-    git(root, "update-index", "--add", "--cacheinfo", f"100644,{git(root, 'rev-parse', first + ':a b.md')},d/x.md")
-    git(root, "commit", "-q", "-m", "tree")
-    with pytest.raises(gate.AdmissionError, match="is a tree, not a file"):
-        gate._blob_at(root, git(root, "rev-parse", "HEAD"), "d")
-    with pytest.raises(gate.AdmissionError):
-        gate._blob_at(root, head, "a\nb.md")
-
-
-def test_a_gitlink_that_older_git_calls_missing_still_reads_as_absent(tmp_path, monkeypatch) -> None:
-    # Before 2.51, cat-file answered "<name> missing" for a gitlink too.
-    root = tmp_path / "repo"
-    init_repo(root)
-    commit(root, {"a.md": "x\n"}, "file")
-    git(root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},sub")
-    git(root, "commit", "-q", "-m", "submodule")
-    head = git(root, "rev-parse", "HEAD")
-    real = gate._git_bytes
-    answers: list[bytes] = []
-
-    def before_2_51(root_, *args, **kwargs):
-        answer = real(root_, *args, **kwargs)
-        if args[:1] == ("cat-file",):
-            if answer.endswith(b" submodule\n"):  # Git 2.51 or newer
-                answer = kwargs["input_data"].rstrip(b"\n") + b" missing\n"
-            answers.append(answer)
-        return answer
-
-    monkeypatch.setattr(gate, "_git_bytes", before_2_51)
-    assert gate._blob_at(root, head, "sub") is None
-    assert answers == [f"{head}:sub missing\n".encode()]
-    assert gate._blob_at(root, head, "absent.md") is None
-
-
-def test_only_a_gitlink_may_name_a_commit(tmp_path) -> None:
-    # A file entry naming a commit is a corrupt tree, not an absent report.
-    root = tmp_path / "repo"
-    init_repo(root)
-    first = commit(root, {"a.md": "x\n"}, "file")
-    git(root, "update-index", "--add", "--cacheinfo", f"100644,{first},r.md")
-    git(root, "commit", "-q", "-m", "a file entry naming a commit")
-    with pytest.raises(gate.AdmissionError, match="is a commit, not a file"):
-        gate._blob_at(root, git(root, "rev-parse", "HEAD"), "r.md")
-
-
-@pytest.mark.parametrize("name", ["back\\slash.md", "d/./x.md", "d//x.md", "d/../a.md", "d/"])
-def test_absence_is_not_claimed_for_a_name_git_would_rewrite(tmp_path, name) -> None:
-    root = tmp_path / "repo"
-    init_repo(root)
-    head = commit(root, {"a.md": "x\n"}, "file")
-    with pytest.raises(gate.AdmissionError, match="cannot confirm"):
-        gate._blob_at(root, head, name)
-
-
 def test_a_report_whose_object_this_clone_lacks_is_not_an_absent_report(tmp_path) -> None:
-    # cat-file answers "missing" for a lost object too; a damaged clone must
-    # not make a FAIL disappear beside an admitting GO.
+    # A lost object must not make a FAIL disappear beside an admitting GO: a
+    # damaged clone ends the evaluation instead of admitting.
     root = tmp_path / "repo"
     base, fail, head = _fail_beside_sibling_go(root, fail_model="claude-opus-5")
     blob = git(root, "rev-parse", f"{head}:{fail}")
     loose = root / ".git" / "objects" / blob[:2] / blob[2:]
     loose.chmod(0o644)
     loose.unlink()
-    with pytest.raises(gate.AdmissionError, match="names an object this repository does not have"):
+    with pytest.raises(gate.AdmissionError):
         gate.evaluate(root, base, head)
 
 
@@ -1071,23 +1011,6 @@ def test_a_git_that_cannot_start_is_an_environment_error(tmp_path, monkeypatch, 
     monkeypatch.setattr(gate.git_runner, "git_program", no_git)
     assert gate.main(["--root", str(root), "--base", base, "--head", head]) == 2
     assert "environment error: cannot run Git: Pipeline requires" in capsys.readouterr().err
-
-
-def test_go_from_a_retired_reviewer_neither_admits_nor_counts_as_invalid(
-    tmp_path, monkeypatch
-) -> None:
-    root = tmp_path / "repo"
-    base = init_repo(root)
-    candidate = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
-    request, request_commit = add_request(root, base, candidate)
-    report, head = add_report(root, request, request_commit, reviewer_model="claude-opus-5")
-    _retire(monkeypatch, "claude-opus-5")
-    outcome = gate.evaluate(root, base, head)
-    assert not outcome.admitted
-    assert candidate in outcome.uncovered
-    assert outcome.invalid_reports == []
-    reasons = [reason for path, reason in outcome.skipped_reports if path == report]
-    assert len(reasons) == 1 and reasons[0].startswith("not currently admitted: ")
 
 
 @pytest.mark.parametrize(
@@ -1153,3 +1076,140 @@ def test_gate_reads_committed_bytes_whatever_the_locale(tmp_path) -> None:
     output = result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace")
     assert result.returncode == 0, output
     assert "Traceback" not in output
+
+
+@pytest.mark.parametrize("verdict", ["GO", "NITS"])
+def test_old_reviewer_cannot_grant_fresh_coverage(tmp_path, verdict):
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "control"}, "candidate")
+    request, published = add_request(root, base, head)
+    _, report = add_report(root, request, published, verdict=verdict, reviewer_model="claude-opus-5")
+    for start in (base, published):  # both the complete PR and a report-only range
+        result = gate.evaluate(root, start, report)
+        assert not result.admitted
+        assert "frontier ID" in gate.render(result)
+
+
+def test_old_fail_survives_rotation_and_current_reviewer_can_remediate(tmp_path):
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    candidate = commit(root, {"pipeline/control.py": "control"}, "candidate")
+    request, published = add_request(root, base, candidate)
+    failed, first = add_report(root, request, published, verdict="FAIL", reviewer_model="claude-opus-5")
+    result = gate.evaluate(root, base, first)
+    assert result.blocking_failures and not result.admitted
+    assert not gate.evaluate(root, published, first).admitted
+    fixed = commit(root, {"pipeline/control.py": "updated"}, "fix")
+    request, published = add_request(root, candidate, fixed, stamp="2026-09-02T10-02-00Z")
+    _, final = add_report(root, request, published, stamp="2026-09-02T10-03-00Z",
+                          supersedes=f"{failed}@{first}")
+    assert gate.evaluate(root, base, final).admitted
+
+
+@pytest.mark.parametrize("verdict", ["GO", "NITS"])
+def test_catching_up_after_a_reviewer_rotation_keeps_the_base_report_historical(
+    tmp_path, verdict
+):
+    root = tmp_path / "repo"
+    fork = init_repo(root)
+    git(root, "config", "core.autocrlf", "false")
+    rotation = commit(root, {"pipeline/policy.py": "new_policy = True\n"}, "rotate")
+    request, trigger = add_request(root, fork, rotation)
+    old, _ = add_report(root, request, trigger, verdict=verdict, reviewer_model="claude-opus-5")
+    base = commit(root, {"notes.txt": "landed\n"}, "advance integration")
+
+    git(root, "checkout", "-q", "-b", "peer", fork)
+    peer = commit(root, {"pipeline/peer.py": "enabled = True\n"}, "peer change")
+    git(root, "merge", "-q", "--no-ff", base, "-m", "catch up")
+    merged = git(root, "rev-parse", "HEAD")
+    pending = gate.evaluate(root, base, merged)
+    assert not pending.invalid_reports, gate.render(pending)
+    assert peer in pending.uncovered and merged in pending.uncovered
+
+    request, trigger = add_request(root, base, merged, stamp="2026-09-02T10-02-00Z")
+    _, approved = add_report(root, request, trigger, stamp="2026-09-02T10-03-00Z")
+    result = gate.evaluate(root, base, approved)
+    assert result.admitted, gate.render(result)
+    assert all(coverage.path != old for coverage in result.coverages)
+
+    # The same report is newly introduced relative to the earlier base.
+    incoming = gate.evaluate(root, fork, approved)
+    assert not incoming.admitted
+    assert any(path == old and "frontier ID" in why for path, why in incoming.invalid_reports)
+
+    changed = commit(root, {old: "edited history\n"}, "tamper")
+    rejected = gate.evaluate(root, base, changed)
+    assert not rejected.admitted
+    assert any(old in mutation for mutation in rejected.artifact_mutations)
+
+
+@pytest.mark.parametrize("retired", [False, True], ids=["current", "retired"])
+def test_report_only_fail_blocks_and_cli_says_so(tmp_path, capsys, retired):
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "control"}, "candidate")
+    request, trigger = add_request(root, base, head)
+    reviewer = {"reviewer_model": "claude-opus-5"} if retired else {}
+    path, report = add_report(root, request, trigger, verdict="FAIL", **reviewer)
+    assert gate.main(["--root", str(root), "--base", trigger, "--head", report]) == 1
+    output = capsys.readouterr().out
+    assert "RESULT: BLOCKED" in output and path in output
+    assert "admitted without review" not in output
+
+
+def test_reaffirming_a_retired_fail_keeps_the_report_only_range_blocked(tmp_path):
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "control"}, "candidate")
+    request, trigger = add_request(root, base, head)
+    old, first = add_report(root, request, trigger, verdict="FAIL", reviewer_model="claude-opus-5")
+    request, second = add_request(root, head, first, stamp="2026-09-02T10-02-00Z")
+    active, latest = add_report(root, request, second, stamp="2026-09-02T10-03-00Z",
+                                verdict="FAIL", supersedes=f"{old}@{first}")
+    result = gate.evaluate(root, trigger, latest)
+    assert not result.admitted and not result.invalid_reports
+    assert [path for path, _ in result.blocking_failures] == [active]
+    request, third = add_request(root, first, latest, stamp="2026-09-02T10-04-00Z")
+    _, resolved = add_report(root, request, third, stamp="2026-09-02T10-05-00Z",
+                             verdict="NITS", supersedes=f"{active}@{latest}")
+    assert gate.evaluate(root, trigger, resolved).admitted
+
+
+def test_a_report_read_error_cannot_be_treated_as_an_absent_report(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "control"}, "candidate")
+    request, trigger = add_request(root, base, head)
+    path, report = add_report(root, request, trigger, verdict="FAIL")
+    read = gate._git_bytes
+
+    def unreadable(repo, *args, **kwargs):
+        if args == ("cat-file", "blob", f"{report}:{path}"):
+            raise gate.AdmissionError("filename too long")
+        return read(repo, *args, **kwargs)
+
+    monkeypatch.setattr(gate, "_git_bytes", unreadable)
+    with pytest.raises(gate.AdmissionError, match="filename too long"):
+        gate.evaluate(root, trigger, report)
+
+
+def test_new_frontier_can_approve_but_a_name_alone_cannot(tmp_path):
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    candidate = commit(root, {"pipeline/control.py": "x"}, "candidate")
+    request, trigger = add_request(root, base, candidate)
+    model = "claude-future-99-1"
+    _, approved = add_report(root, request, trigger, reviewer_model=model)
+    result = gate.evaluate(root, base, approved)
+    assert result.admitted, gate.render(result)
+
+    git(root, "checkout", "-qb", "without-selection", trigger)
+    body = report_body(request, trigger, reviewer_model=model)
+    body = "\n".join(line for line in body.splitlines() if not line.startswith("Frontier:"))
+    path, text = event("2026-09-02T10-01-00Z", "claude", "codex", "verification-report", body)
+    bad = commit(root, {path: text}, "missing check")
+    for start in (base, trigger):
+        result = gate.evaluate(root, start, bad)
+        assert not result.admitted and result.invalid_reports
+        assert "Frontier" in gate.render(result)
