@@ -115,6 +115,95 @@ def test_real_win32_dacl_with_only_system_inheritable_access_is_refused(tmp_path
         team_windows.validate_private(broken)
 
 
+def _icacls(path: Path, *args: str) -> None:
+    icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+    subprocess.run([icacls, path, *args], check=True, capture_output=True)
+
+
+@pytest.mark.parametrize(
+    ("name", "child_grant", "deny_spec"),
+    [
+        ("raw_data_bits_only", "(RD,WD,AD)", None),
+        ("group_deny_write", "(M)", "*S-1-5-32-545:(OI)(CI)(IO)(WD)"),
+        ("creator_owner_deny_write", "(M)", "*S-1-3-0:(OI)(CI)(IO)(WD)"),
+    ],
+)
+def test_real_win32_child_sidecar_lockout_masks_and_denies_are_refused(
+    tmp_path, name, child_grant, deny_spec,
+):
+    import team_store
+
+    user, _ = team_windows._current_user()
+    directory = tmp_path / name
+    directory.mkdir()
+    _icacls(directory, "/inheritance:r", "/grant:r", f"*{user}:(F)")
+    _icacls(directory, "/remove", f"*{team_windows._OWNER_RIGHTS}")
+    _icacls(directory, "/grant", f"*{user}:(OI)(CI)(IO){child_grant}")
+    if deny_spec is not None:
+        _icacls(directory, "/deny", deny_spec)
+
+    with pytest.raises(ValueError, match="pass its Windows ACL"):
+        team_windows.secure_directory(directory)
+
+    # Also verify a regular sidecar/file carrying that insufficient mask or deny is refused directly.
+    good_dir = tmp_path / f"{name}_file_check"
+    team_windows.secure_directory(good_dir)
+    db = good_dir / "messages.sqlite3"
+    db.write_bytes(b"")
+    wal = Path(f"{db}-wal")
+    wal.write_bytes(b"")
+    _icacls(wal, "/inheritance:r", "/grant:r", f"*{user}:{child_grant}")
+    _icacls(wal, "/remove", f"*{team_windows._OWNER_RIGHTS}")
+    if deny_spec is not None:
+        _icacls(wal, "/deny", "*S-1-5-32-545:(WD)")
+    with pytest.raises(ValueError, match="owner read/write access"):
+        team_store._validate_windows_store(db)
+
+
+@pytest.mark.parametrize(
+    ("name", "child_grant"),
+    [
+        ("modify", "(M)"),
+        ("mapped_read_write", "(RD,WD,AD,REA,WEA,RA,WA,RC,S)"),
+    ],
+)
+def test_real_win32_two_connection_sqlite_wal_control_succeeds(tmp_path, name, child_grant):
+    from contextlib import ExitStack, closing
+    import team_store
+
+    user, _ = team_windows._current_user()
+    directory = tmp_path / name
+    directory.mkdir()
+    _icacls(directory, "/inheritance:r", "/grant:r", f"*{user}:(F)")
+    _icacls(directory, "/remove", f"*{team_windows._OWNER_RIGHTS}")
+    _icacls(
+        directory, "/grant",
+        f"*{team_windows._SYSTEM}:(OI)(CI)(F)",
+        f"*{team_windows._ADMINS}:(OI)(CI)(F)",
+        f"*{user}:(OI)(CI)(IO){child_grant}",
+    )
+
+    team_windows.secure_directory(directory)
+    db = directory / "messages.sqlite3"
+    with ExitStack() as stack:
+        first = stack.enter_context(closing(sqlite3.connect(db, timeout=1.0)))
+        assert first.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+        first.execute("create table items (val text)")
+        first.commit()
+
+        team_store._validate_windows_store(db)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{db}{suffix}")
+            assert sidecar.exists()
+            with sidecar.open("r+b"):
+                pass
+
+        second = stack.enter_context(closing(sqlite3.connect(db, timeout=1.0)))
+        second.execute("insert into items values ('write passed')")
+        second.commit()
+        assert first.execute("select val from items").fetchall() == [("write passed",)]
+
+
 def test_split_token_elevation_refuses_administrators_owner_and_direct_directory_creation(
     tmp_path, monkeypatch,
 ):

@@ -422,3 +422,20 @@ def test_status_snapshot_retries_transient_permission_error_and_preserves_persis
     assert denied["state"] == "unavailable"
     assert "persistent ACL denial" in denied["detail"]
     assert "stayed busy" not in denied["detail"]
+
+    # Mixed exhaustion: 7 permission denials followed by a concurrent main/WAL change on attempt 8
+    # must preserve the permission-denial context rather than reporting only a busy store.
+    mixed_calls = 0
+
+    def mixed_copyfile(src, dst, *args, **kwargs):
+        nonlocal mixed_calls
+        mixed_calls += 1
+        if mixed_calls <= 7:
+            raise PermissionError(13, "denied WAL copy before churn", str(src))
+        raise RuntimeError("team store changed while being fingerprinted")
+
+    monkeypatch.setattr(shutil, "copyfile", mixed_copyfile)
+    mixed = status.collect_team_transport(repo)
+    assert mixed["state"] == "unavailable"
+    assert "stayed busy after permission errors" in mixed["detail"]
+    assert "denied WAL copy before churn" in mixed["detail"]
