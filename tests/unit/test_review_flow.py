@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import io
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 import ci_admission_gate as gate
+import mailbox_writer
 import review_flow
-from formal_review_support import commit, git, init_repo
+from formal_review_support import CLAUDE_REVIEWER, add_request, commit, frontier_line, git, init_repo
 
 
 def _candidate(tmp_path: Path) -> tuple[Path, str, str]:
@@ -27,11 +29,17 @@ def _publish(root: Path, base: str, head: str = "HEAD") -> tuple[str, str]:
     )
 
 
+def _evidence(reviewer_model: str) -> str:
+    today = datetime.now(timezone.utc).date().isoformat()
+    return frontier_line(reviewer_model, today) + "\n$ pytest -q\n→ passed\n"
+
+
 def _accept(root: Path, **overrides) -> tuple[str, str]:
+    model = overrides.pop("reviewer_model", CLAUDE_REVIEWER)
     arguments = dict(
-        reviewer="claude", reviewer_model="claude-sonnet-5", verdict="GO",
+        reviewer="claude", reviewer_model=model, verdict="GO",
         findings="The reviewed range is acceptable.",
-        evidence="$ pytest -q\n→ passed", subject="GO on the control change",
+        evidence=_evidence(model), subject="GO on the control change",
     )
     arguments.update(overrides)
     return review_flow.accept_request(root, **arguments)
@@ -108,11 +116,11 @@ def test_cli_entry_points_round_trip(tmp_path: Path, monkeypatch, capsys) -> Non
     ]) == 0
     assert "published coordination/mailbox/sent/" in capsys.readouterr().out
     evidence = tmp_path / "evidence.txt"
-    evidence.write_text("$ pytest -q\n→ passed\n", encoding="utf-8")
+    evidence.write_text(_evidence(CLAUDE_REVIEWER), encoding="utf-8")
     monkeypatch.setattr("sys.stdin", io.StringIO("Acceptable."))
     assert review_flow.accept_main([
         "--repo-root", str(root), "--reviewer", "claude", "--reviewer-model",
-        "claude-sonnet-5", "--verdict", "GO", "--subject", "GO", "--evidence-file", str(evidence),
+        CLAUDE_REVIEWER, "--verdict", "GO", "--subject", "GO", "--evidence-file", str(evidence),
     ]) == 0
     assert review_flow.land_check_main(["--repo-root", str(root), "--base", base]) == 0
     assert "READY TO LAND" in capsys.readouterr().out
@@ -123,3 +131,12 @@ def test_cli_entry_points_round_trip(tmp_path: Path, monkeypatch, capsys) -> Non
         "--head", base, "--subject", "wrong head",
     ]) == 1
     assert "not the reviewed head" in capsys.readouterr().err
+
+
+def test_nonfrontier_reviewer_refused_before_publication(tmp_path: Path) -> None:
+    root, base, head = _candidate(tmp_path)
+    _, request = add_request(root, base, head)
+    with pytest.raises(mailbox_writer.MailboxWriterError, match="frontier ID"):
+        _accept(root, reviewer_model="claude-sonnet-5")
+    assert git(root, "rev-parse", "HEAD") == request
+    assert git(root, "status", "--porcelain") == ""

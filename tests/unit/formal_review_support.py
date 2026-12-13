@@ -4,6 +4,21 @@ from pathlib import Path
 
 from team_test_support import git
 
+CLAUDE_REVIEWER = "claude-fable-5-2"
+CODEX_REVIEWER = "gpt-6.3-astra"
+
+
+def frontier_line(model_id: str, date: str) -> str:
+    catalog = (
+        "https://platform.claude.com/docs/en/models/overview"
+        if model_id.startswith("claude-")
+        else "https://developers.openai.com/api/docs/models"
+    )
+    return (
+        f"Frontier: {date} | {model_id} | {catalog} | high | "
+        "Best available for reviewing approval and supersession logic"
+    )
+
 
 def init_repo(root: Path) -> str:
     root.mkdir(parents=True, exist_ok=True)
@@ -75,7 +90,8 @@ def report_body(
     request_commit: str,
     *,
     verdict: str = "GO",
-    reviewer_model: str = "claude-sonnet-5",
+    reviewer_model: str = CLAUDE_REVIEWER,
+    date: str | None = None,
     high_risk: bool = True,
     supersedes: str | None = None,
 ) -> str:
@@ -97,6 +113,7 @@ def report_body(
         "",
         "## Evidence",
         "",
+        frontier_line(reviewer_model, date or Path(request_path).name[:10]),
         "$ pytest -q",
         "→ passed",
     ]
@@ -133,7 +150,7 @@ def add_report(
     reviewer: str = "claude",
     recipient: str = "codex",
     verdict: str = "GO",
-    reviewer_model: str = "claude-sonnet-5",
+    reviewer_model: str = CLAUDE_REVIEWER,
     high_risk: bool = True,
     supersedes: str | None = None,
 ) -> tuple[str, str]:
@@ -147,6 +164,7 @@ def add_report(
             request_commit,
             verdict=verdict,
             reviewer_model=reviewer_model,
+            date=stamp[:10],
             high_risk=high_risk,
             supersedes=supersedes,
         ),

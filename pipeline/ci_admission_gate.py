@@ -13,8 +13,9 @@ committed review at all. This gate closes exactly that gap and nothing more:
   2. List the commits in that range that touch an authority surface.
   3. Reject changes to already-published formal artifacts, even in mailbox-only
      ranges. Requests and reports are append-only; supersession retains originals.
-     Otherwise, if there are no authority changes, ordinary and material work keeps its
-     existing proportionate verification; this gate adds no ceremony to it.
+     Validate incoming formal reports even in a report-only range. Only the
+     current frontier choice can grant approval. Prior FAILs still block until
+     properly superseded. Ordinary work without a report is unaffected.
   4. Otherwise require every such commit to be covered by a committed,
      structurally valid verification-report at HEAD whose verdict is GO or
      NITS and whose bound request declares `high-risk-control`. Validation is
@@ -145,10 +146,11 @@ class Outcome:
     skipped_reports: list[tuple[str, str]] = field(default_factory=list)
     uncovered: dict[str, tuple[str, ...]] = field(default_factory=dict)
     artifact_mutations: list[str] = field(default_factory=list)
+    invalid_reports: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def admitted(self) -> bool:
-        return not self.uncovered and not self.blocking_failures and not self.artifact_mutations
+        return not (self.uncovered or self.blocking_failures or self.artifact_mutations or self.invalid_reports)
 
 
 def _git(root: Path, *args: str, input_data: str | None = None) -> str:
@@ -271,7 +273,7 @@ def _artifact_changes(root: Path, base: str, head: str) -> tuple[list[str], list
 def _known_kinds_at(root: Path, head: str) -> frozenset[str]:
     """Read the candidate commit's kind registry, never checkout bytes."""
 
-    text = _git(root, "show", f"{head}:coordination/mailbox/kinds.txt")
+    text = _git(root, "cat-file", "blob", f"{head}:coordination/mailbox/kinds.txt")
     kinds = frozenset(
         line.strip()
         for line in text.splitlines()
@@ -406,58 +408,56 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
     if outcome.artifact_mutations:
         return outcome
     outcome.authority_commits = authority_commits(root, base, head)
-    if not outcome.authority_commits:
+    # A report-only range can still introduce a new formal verdict.
+    if not outcome.authority_commits and not any(pair.REPORT_RE.fullmatch(p) for p in touched_events):
         return outcome
 
     kinds = _known_kinds_at(root, head)
     parsed: dict[str, tuple[pair.VerificationReport, pair.VerifyRequest]] = {}
-    carried_from_base: set[str] = set()
+    introductions: dict[str, str] = {}
     for path in (item for item in touched_events if item.endswith(_REPORT_SUFFIX)):
         introduction = _introduction_commit(root, head, path)
-        try:
-            raw = _git(root, "show", f"{head}:{path}").encode("utf-8")
-        except AdmissionError:
-            # Retiring history is allowed, but trusted-base verdicts still
-            # govern until a valid superseding report exists.
-            try:
-                raw = _git(root, "show", f"{base}:{path}").encode("utf-8")
-            except AdmissionError:
-                outcome.skipped_reports.append(
-                    (path, "absent at integration base and candidate head")
-                )
-                continue
-            carried_from_base.add(path)
-        else:
-            if raw != _git(root, "show", f"{introduction}:{path}").encode("utf-8"):
-                raise AdmissionError(f"immutable review artifact changed: {path}")
+        # A catch-up merge compares both parents. A report pulled in from
+        # the trusted base is history, even when that diff shows an addition.
+        historical = _is_ancestor(root, introduction, base)
+        # All listed formal paths are append-only. A missing or unreadable
+        # blob is an error, never evidence that the report can be ignored.
+        raw = _git(root, "cat-file", "blob", f"{head}:{path}").encode("utf-8")
+        if raw != _git(root, "cat-file", "blob", f"{introduction}:{path}").encode("utf-8"):
+            raise AdmissionError(f"immutable review artifact changed: {path}")
         try:
             _validate_current_envelope(root, raw, path, kinds)
             report = pair.parse_verification_report_committed_bytes(root, path, raw)
         except (mailbox_writer.MailboxWriterError, pair.CompactPairError) as exc:
+            if not historical and pair.REPORT_RE.fullmatch(path):
+                outcome.invalid_reports.append((path, str(exc)))
             outcome.skipped_reports.append((path, f"unparseable: {exc}"))
             continue
         # Trusted PR admission deliberately keeps the checkout at the base and
         # reads the fetched candidate by explicit SHA. Supersession ancestry
         # must use that same candidate history, not the checkout's literal HEAD.
         violations = pair.validate_published_report(
-            root, report, introduction, history_head=head
+            root, report, introduction, history_head=head,
+            current_admission=not historical and report.verdict != "FAIL",
         )
         if violations:
+            if not historical and pair.REPORT_RE.fullmatch(path):
+                outcome.invalid_reports.append((path, "; ".join(violations)))
             outcome.skipped_reports.append((path, "; ".join(violations)))
             continue
-        try:
-            request = pair.request_for_report(root, report)
-        except pair.CompactPairError as exc:
-            outcome.skipped_reports.append((path, f"request binding invalid: {exc}"))
+        if historical:
+            outcome.skipped_reports.append((path, "already in integration history"))
             continue
+        # The request was validated above, under the same admission rules.
+        request = pair.request_for_report(root, report, current_admission=report.verdict != "FAIL")
         parsed[path] = report, request
+        introductions[path] = introduction
 
     superseded = {
         report.supersedes
         for report, _request in parsed.values()
         if report.supersedes
     }
-    introductions = {path: _introduction_commit(root, head, path) for path in parsed}
     reports_by_ref = {
         (path, introductions[path]): item for path, item in parsed.items()
     }
@@ -478,8 +478,9 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
                     root, report, request, reports_by_ref
                 )
                 failed_commits &= outcome.authority_commits.keys()
-                if failed_commits or path in carried_from_base:
-                    outcome.blocking_failures.append((path, frozenset(failed_commits)))
+                # New, active failures block even in a report-only range.
+                # A change of reviewer identity cannot retire a finding.
+                outcome.blocking_failures.append((path, frozenset(failed_commits)))
             continue
         if request.risk_class != pair.HIGH_RISK_CONTROL:
             outcome.skipped_reports.append(
@@ -530,7 +531,11 @@ def render(outcome: Outcome, *, verbose: bool = False) -> str:
         lines.append("  RESULT: BLOCKED — published formal artifacts are append-only")
         lines.append("  remedy: retain original artifacts and publish a valid Supersedes report")
         return "\n".join(lines)
-    if not outcome.authority_commits:
+    if outcome.invalid_reports:
+        lines.extend(f"  invalid report: {path} — {reason}" for path, reason in outcome.invalid_reports)
+        lines.append("  RESULT: BLOCKED — invalid formal review")
+        return "\n".join(lines)
+    if not outcome.authority_commits and outcome.admitted:
         lines.append(
             "  no authority-surface commits in range — admitted without review "
             "requirement (ordinary/material verification still applies)"

@@ -480,3 +480,20 @@ def test_compose_request_cli_with_finding_ref(tmp_path, monkeypatch, capsys) -> 
         "--finding-ref", f"{relative}@{'0' * 40}",
     ])
     assert exit_code_bad == 1
+
+
+def test_author_rotation_keeps_old_fail_and_separates_cached_eligibility(tmp_path, monkeypatch):
+    import codex_protocol_model as model
+
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    git(root, "config", "core.autocrlf", "false")
+    head = _reviewed_change(root, base)
+    request, trigger = add_request(root, base, head, author_model="gpt-5.6-sol")
+    path, report_commit = add_report(root, request, trigger, verdict="FAIL")
+    report = pair.parse_verification_report(root, path)
+    monkeypatch.setattr(model, "CURRENT_AUTHOR_MODEL_IDS", model.CURRENT_AUTHOR_MODEL_IDS - {"gpt-5.6-sol"})
+    with pair.request_read_scope():
+        assert not pair.validate_published_report(root, report, report_commit, current_admission=False)
+        with pytest.raises(pair.CompactPairError, match="Author model is not currently admitted"):
+            pair.parse_verify_request(root, request, trigger)
