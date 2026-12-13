@@ -59,6 +59,7 @@ def test_request_scope_does_not_reuse_failures_or_survive_exceptions(tmp_path, m
 import compact_pair_loop as pair
 from formal_review_support import (
     CLAUDE_REVIEWER,
+    CODEX_REVIEWER,
     add_report,
     add_request,
     commit,
@@ -167,39 +168,31 @@ def test_author_model_must_match_member(tmp_path) -> None:
     assert "author model family does not match author member" in pair.validate_request_candidate(root, request)
 
 
-def test_agy_may_author_but_not_publish_verdict(tmp_path) -> None:
+def test_agy_may_author_but_cannot_request_self_review(tmp_path) -> None:
     root = tmp_path / "repo"
     base = init_repo(root)
     head = _reviewed_change(root, base)
-    path, text = event(
-        "2026-09-02T10-00-00Z",
-        "agy",
-        "claude",
-        "verify-request",
-        request_body(base, head, author_model="gemini-3.8-flash-high"),
-    )
+    body = request_body(base, head, author_model="gemini-3.8-flash-high")
+    path, text = event("2026-09-02T10-00-00Z", "agy", "claude", "verify-request", body)
     request = pair._parse_request_bytes(root, path, text.encode(), "")
     assert pair.validate_request_candidate(root, request) == []
-    bad_report, _ = event(
-        "2026-09-02T10-01-00Z",
-        "agy",
-        "codex",
-        "verification-report",
-        "body",
-    )
-    assert pair.REPORT_RE.fullmatch(bad_report) is None
+    path, text = event("2026-09-02T10-00-00Z", "agy", "agy", "verify-request", body)
+    with pytest.raises(pair.CompactPairError, match="self-addressed"):
+        pair._parse_request_bytes(root, path, text.encode(), "")
 
 
-def test_report_rejects_reviewer_model_laundering(tmp_path) -> None:
+@pytest.mark.parametrize("reviewer", ("claude", "agy"))
+def test_report_rejects_reviewer_model_laundering(tmp_path, reviewer) -> None:
     root = tmp_path / "repo"
     base = init_repo(root)
     head = _reviewed_change(root, base)
-    request_path, request_commit = add_request(root, base, head)
+    request_path, request_commit = add_request(root, base, head, reviewer=reviewer)
     report_path, _ = add_report(
         root,
         request_path,
         request_commit,
-        reviewer_model="gpt-5.6-terra",
+        reviewer=reviewer,
+        reviewer_model=CODEX_REVIEWER,
     )
     report = pair.parse_verification_report(root, report_path)
     violations = pair.validate_report(root, report)

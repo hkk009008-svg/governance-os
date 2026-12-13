@@ -74,7 +74,9 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 '{"after_id": 0}' | & $py pipeline\cli.py team call --member claude --stdin team_wait
 ```
 
-Use the `resume_cursor` from `team_status` as `after_id`. From another
+Use the `resume_cursor` from `team_status` as `after_id`; a reply's
+`reply_to` there confirms delivery, and two sessions that disagree should
+compare the `store` path each `team_status` reports. From another
 repository, `$py` would name that repository's environment: add `--repo-root`
 and give this checkout's interpreter and dispatcher by their full paths, for
 example

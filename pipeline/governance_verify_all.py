@@ -35,8 +35,9 @@ def _project_smoke() -> int:
         failures.append(f"desktop config check failed: {exc}")
     try:
         import codex_protocol_model
-        if codex_protocol_model.CURRENT_REVIEW_FAMILIES != frozenset({"claude", "gpt"}):
-            failures.append("formal review families must remain claude and gpt")
+        import protocol_mailbox
+        if set(codex_protocol_model.MEMBER_MODEL_FAMILIES) != protocol_mailbox.FORMAL_REVIEWERS:
+            failures.append("review routes and member model families must agree")
     except Exception as exc:
         failures.append(f"review policy import failed: {exc}")
     if failures:

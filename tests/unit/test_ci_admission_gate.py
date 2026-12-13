@@ -10,7 +10,9 @@ import pytest
 
 import ci_admission_gate as gate
 from formal_review_support import (
+    AGY_REVIEWER,
     CLAUDE_REVIEWER,
+    CODEX_REVIEWER,
     add_report,
     add_request,
     commit,
@@ -456,16 +458,73 @@ def test_authority_change_without_report_is_blocked(tmp_path) -> None:
     assert not outcome.admitted
 
 
-def test_high_risk_cross_family_go_admits_exact_range(tmp_path) -> None:
+@pytest.mark.parametrize("author,author_model,reviewer,reviewer_model,verdict", (
+    ("codex", "gpt-5.6-sol", "claude", CLAUDE_REVIEWER, "GO"),
+    ("codex", "gpt-5.6-sol", "agy", AGY_REVIEWER, "GO"),
+    ("claude", "claude-sonnet-5", "agy", AGY_REVIEWER, "NITS"),
+    ("claude", "claude-sonnet-5", "codex", CODEX_REVIEWER, "GO"),
+    ("agy", AGY_REVIEWER, "codex", CODEX_REVIEWER, "GO"),
+    ("agy", AGY_REVIEWER, "claude", CLAUDE_REVIEWER, "GO"),
+))
+def test_high_risk_cross_family_verdict_admits_exact_range(
+    tmp_path, author, author_model, reviewer, reviewer_model, verdict,
+) -> None:
     root = tmp_path / "repo"
     base = init_repo(root)
     candidate = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
-    request_path, request_commit = add_request(root, base, candidate)
-    _report_path, report_commit = add_report(root, request_path, request_commit)
+    request_path, request_commit = add_request(
+        root, base, candidate, author=author, author_model=author_model, reviewer=reviewer,
+    )
+    report_path, report_commit = add_report(
+        root, request_path, request_commit, reviewer=reviewer, recipient=author,
+        reviewer_model=reviewer_model, verdict=verdict,
+    )
     outcome = gate.evaluate(root, base, report_commit)
-    assert outcome.admitted
+    assert outcome.admitted, gate.render(outcome)
     assert set(outcome.authority_commits) == {candidate}
-    assert len(outcome.coverages) == 1
+    assert [(c.path, c.verdict) for c in outcome.coverages] == [(report_path, verdict)]
+
+
+def test_agy_cannot_approve_with_effort_in_the_model_id(tmp_path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    candidate = commit(root, {"pipeline/control.py": "change"}, "candidate")
+    request, trigger = add_request(root, base, candidate, reviewer="agy")
+    _, tip = add_report(root, request, trigger, reviewer="agy", reviewer_model="gemini-9-pro-minimal")
+    outcome = gate.evaluate(root, base, tip)
+    assert not outcome.admitted and outcome.invalid_reports and not outcome.coverages
+
+
+@pytest.mark.parametrize("reviewer,model", (("agy", "gemini-9-pro-minimal"), ("claude", CLAUDE_REVIEWER)))
+def test_invalid_identity_cannot_clear_agy_failure(tmp_path, reviewer, model) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "change"}, "candidate")
+    request, trigger = add_request(root, base, head, reviewer="agy")
+    fail, failed = add_report(root, request, trigger, reviewer="agy", reviewer_model=AGY_REVIEWER, verdict="FAIL")
+    fix = commit(root, {"pipeline/control.py": "corrected"}, "fix")
+    request, trigger = add_request(root, head, fix, reviewer=reviewer, stamp="2026-09-02T10-02-00Z")
+    _, tip = add_report(
+        root, request, trigger, reviewer=reviewer, reviewer_model=model,
+        stamp="2026-09-02T10-03-00Z", supersedes=f"{fail}@{failed}",
+    )
+    outcome = gate.evaluate(root, base, tip)
+    assert not outcome.admitted and outcome.invalid_reports
+    assert [path for path, _ in outcome.blocking_failures] == [fail]
+
+
+def test_agy_fail_blocks_candidate_and_report_only_range(tmp_path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    candidate = commit(root, {"pipeline/control.py": "bad\n"}, "candidate")
+    request, trigger = add_request(root, base, candidate, reviewer="agy")
+    path, report = add_report(
+        root, request, trigger, reviewer="agy", reviewer_model=AGY_REVIEWER, verdict="FAIL",
+    )
+    for start in (base, trigger):
+        outcome = gate.evaluate(root, start, report)
+        assert not outcome.admitted and not outcome.invalid_reports
+        assert [failure for failure, _ in outcome.blocking_failures] == [path]
 
 
 def test_gate_reuses_immutable_request_reads_only_for_one_evaluation(tmp_path, monkeypatch):
@@ -653,20 +712,23 @@ def test_a_gitlink_at_a_base_fail_path_is_an_environment_error_not_an_absent_rep
         gate.evaluate(root, report_commit, head)
 
 
-def test_a_report_from_outside_the_formal_reviewers_is_never_parsed(tmp_path) -> None:
-    # evaluate() counts every parsed FAIL as a formal reviewer's; this holds
-    # because the parser refuses any other publisher.
+def test_a_report_from_a_member_other_than_the_requested_reviewer_never_counts(tmp_path) -> None:
+    # evaluate() counts a FAIL only as the requested reviewer's; every member
+    # may review, so the binding to the request is what refuses the others.
     root = tmp_path / "repo"
     base = init_repo(root)
     candidate = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
     request, request_commit = add_request(root, base, candidate)
+    # AGY's own model ID, so the binding to the request is the only defect.
     report, report_commit = add_report(
-        root, request, request_commit, reviewer="agy", verdict="FAIL"
+        root, request, request_commit, reviewer="agy", verdict="FAIL",
+        reviewer_model=AGY_REVIEWER,
     )
     outcome = gate.evaluate(root, base, report_commit)
-    assert [reason for path, reason in outcome.skipped_reports if path == report] == [
-        "unparseable: verification-report publisher must be codex or claude"
+    assert [reason for path, reason in outcome.invalid_reports if path == report] == [
+        "report publisher is not the requested reviewer"
     ]
+    assert outcome.blocking_failures == [] and outcome.coverages == []
     assert not outcome.admitted
 
 

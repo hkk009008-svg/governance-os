@@ -41,7 +41,7 @@ never read it. `preflight` checks bindings and adapter handshakes.
 ## 4. Formal review and admission
 
 When the risk class requires it, the author publishes one exact-range
-`verify-request` and a non-author reviewer one bound `verification-report`
+`verify-request` and an independent member one bound `verification-report`
 (GO, NITS, or FAIL), both through the fixed writer (`mailbox_writer.py`) into
 `coordination/mailbox/sent/`, append-only.
 

@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_MEMBERS = ("codex", "claude", "agy")
-FORMAL_REVIEWERS = frozenset({"codex", "claude"})
+FORMAL_REVIEWERS = frozenset(APP_MEMBERS)
 RECIPIENTS = (*APP_MEMBERS, "all")
 FORMAL_REVIEW_KINDS = frozenset({"verify-request", "verification-report"})
 SENT_DIRECTORY = "coordination/mailbox/sent"
@@ -55,10 +55,10 @@ def formal_review_route_problem(kind: str, sender: str, recipient: str) -> str |
         if sender not in APP_MEMBERS:
             return "verify-request author must be codex, claude, or agy"
         if recipient not in FORMAL_REVIEWERS:
-            return "verify-request reviewer must be codex or claude"
+            return "verify-request reviewer must be codex, claude, or agy"
     elif kind == "verification-report":
         if sender not in FORMAL_REVIEWERS:
-            return "verification-report publisher must be codex or claude"
+            return "verification-report publisher must be codex, claude, or agy"
         if recipient not in {*APP_MEMBERS, "all"}:
             return "verification-report recipient must be codex, claude, agy, or all"
     else:

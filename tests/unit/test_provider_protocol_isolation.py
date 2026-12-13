@@ -43,12 +43,13 @@ def test_project_adapters_carry_no_role_or_effect_authority() -> None:
         assert "spend" not in serialized
 
 
-def test_agy_models_may_author_but_not_issue_the_accepting_review() -> None:
+def test_agy_uses_an_exact_model_id_and_keeps_effort_separate() -> None:
     assert protocol_model.model_family("gemini-3.8-flash-high") == "gemini"
     assert protocol_model.model_family("gemini-3.7-flash-high") == "gemini"
     assert protocol_model.models_are_independent(
         "gpt-5.6-luna", "gemini-3.8-flash-high"
     )
+    assert protocol_model.models_are_current_review_pair("gpt-5.6-luna", "gemini-9-pro")
     assert not protocol_model.models_are_current_review_pair(
         "gpt-5.6-luna", "gemini-3.8-flash-high"
     )
@@ -57,8 +58,8 @@ def test_agy_models_may_author_but_not_issue_the_accepting_review() -> None:
     )
 
 
-def test_formal_review_pair_remains_claude_and_gpt_only() -> None:
-    assert protocol_model.CURRENT_REVIEW_FAMILIES == frozenset({"claude", "gpt"})
+def test_only_the_three_desktop_families_can_review() -> None:
+    assert protocol_model.CURRENT_REVIEW_FAMILIES == {"claude", "gpt", "gemini"}
     assert not protocol_model.models_are_current_review_pair("gpt-5.6-luna", "opus[1m]")
     assert protocol_model.models_are_current_review_pair(
         "gpt-5.6-luna", CLAUDE_REVIEWER

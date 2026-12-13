@@ -13,7 +13,8 @@ import pytest
 
 import mailbox_writer
 from formal_review_support import (
-    CLAUDE_REVIEWER, CODEX_REVIEWER, commit, event, git, init_repo, report_body, request_body,
+    AGY_REVIEWER, CLAUDE_REVIEWER, CODEX_REVIEWER, commit, event, git, init_repo,
+    report_body, request_body,
 )
 
 
@@ -210,11 +211,11 @@ def test_writer_accepts_only_formal_artifacts(kind: str) -> None:
     assert mailbox_writer.new_write_envelope_problem(kind, "codex", "claude")
 
 
-def test_agy_cannot_publish_a_verdict() -> None:
+def test_agy_cannot_publish_a_self_review() -> None:
     problem = mailbox_writer.new_write_envelope_problem(
-        "verification-report", "agy", "codex"
+        "verification-report", "agy", "agy"
     )
-    assert problem == "verification-report publisher must be codex or claude"
+    assert "self-addressed" in problem
 
 
 def test_envelope_validation_binds_filename_sender(tmp_path) -> None:
@@ -249,6 +250,8 @@ def test_envelope_validation_reads_the_kind_registry_unless_given(tmp_path) -> N
 @pytest.mark.parametrize("author,author_model,reviewer,reviewer_model", (
     ("codex", "gpt-5.6-sol", "claude", CLAUDE_REVIEWER),
     ("claude", "claude-sonnet-5", "codex", CODEX_REVIEWER),
+    ("codex", "gpt-5.6-sol", "agy", AGY_REVIEWER),
+    ("claude", "claude-sonnet-5", "agy", AGY_REVIEWER),
 ))
 def test_report_publication_reproduces_request_binding(
     tmp_path, monkeypatch, author, author_model, reviewer, reviewer_model,
