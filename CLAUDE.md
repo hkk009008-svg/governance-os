@@ -14,8 +14,8 @@ independent review. Ground architectural conclusions in the current diff and
 executed evidence. Keep ordinary work direct; parallelize only independent
 work and serialize writes to shared paths.
 
-At a formal boundary Claude may author, or review as the non-author, one
-exact committed range; a high-risk verdict needs a different model family
-from the author. Publish a verdict only after the Claude task directly grants
-reviewer responsibility for that range. Do not launch another app or provider
-from the shell. External effects need exact current user authority.
+Claude may author or independently review. Follow the shared
+[formal review](.agents/skills/formal-review/SKILL.md) assignment scope.
+Review each exact range separately. High-risk reviews require a different
+model family. Never launch another app or provider from the shell. External
+effects need exact current user authority.
