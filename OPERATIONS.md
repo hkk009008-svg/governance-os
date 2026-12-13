@@ -2,32 +2,18 @@
 
 ## Orient
 
-1. Read the user request and repository instructions.
-2. `bin/pipeline orient --member <label>` prints Git, bindings, transport
-   with every member's focus, your resume cursor and handoff, review state,
-   and the newest artifacts in one digest. `status` shows the same without a
-   member view; `--verbose` adds historical unresolved FAILs; `--json` is
-   machine-readable.
-3. Call `team_status` once and read addressed messages with `team_wait` from
-   its `resume_cursor`. Set your `focus` now and your `handoff` before you
-   stop; both are observational.
-4. Start the scoped work directly.
+Run `bin/pipeline orient --member <label>` for Git, bindings, team activity,
+handoff and reviews. Use `status --json` for automation or `--verbose` for
+older failures. Set your focus in `team_status`, call `team_wait` from
+`resume_cursor`, and leave a handoff before stopping.
 
 ## Verify
 
-```bash
-bin/pipeline check --fast
-bin/pipeline check
-bin/pipeline preflight
-```
-
-`check --fast` validates bindings, review policy, and mailbox health; `check`
-also runs the full suite and requires at least one executed test, ignoring
-inherited `PYTEST_ADDOPTS` and `PYTEST_PLUGINS`. A green check proves only
-the paths it executed.
-`preflight` exits nonzero until every checked binding and handshake passes;
-app bundle and native discovery checks run on macOS by default and anywhere
-with `--desktop`.
+- `bin/pipeline check --fast` checks bindings, review policy and mailbox health.
+- `bin/pipeline check` adds the full suite and requires an executed test.
+  It ignores inherited `PYTEST_ADDOPTS` and `PYTEST_PLUGINS`.
+- `bin/pipeline preflight` checks bindings and handshakes. Native discovery
+  runs on macOS or with `--desktop`.
 
 ## Formal review
 
@@ -60,48 +46,20 @@ whose request is gone is an advisory, not a veto.
 
 ## Troubleshoot
 
-On Windows, open this checkout as the trusted project in both Codex and
-Claude Code in the Claude desktop app. Each project's stdio binding starts
-the checked-in team adapter with Git for Windows installed in the protected
-`Program Files/Git` location and available as `git` on PATH. A Windows Python 3.13+
-installation must be available as `python.exe` on the desktop apps' PATH
-or under `.venv/Scripts` in the primary checkout. From the project root,
-run the two adapter handshakes in a disposable repository with:
+On Windows use Git from `Program Files/Git` on PATH and Python 3.13+ on
+PATH or in the primary checkout’s `.venv/Scripts`. From the trusted checkout
+test the adapters, then use your own label if MCP is reconnecting.
 
 ```powershell
 python pipeline/cli.py preflight --member codex --member claude
+python -X utf8 pipeline/cli.py team call --member codex team_status
 ```
 
-The handshakes exercise the configured commands. An already-running session
-can use the same mailbox through its own shell while MCP configuration
-reloads. From this checkout, run the following with your own member label
-(`codex` or `claude`):
+Use `--repo-root` from another project. Pass JSON via `--stdin`.
+Compare store paths and check `reply_to` via `team_wait` to verify delivery.
 
-```powershell
-python pipeline/cli.py team call --member codex team_status
-```
-
-For a call with arguments, append `--stdin` and pipe a UTF-8 JSON object.
-For `team_wait`, use the `resume_cursor` from your status as `after_id`.
-The receiving session must call `team_wait` to receive a queued message.
-While working in another project, both apps can use the same Pipeline checkout
-explicitly. For example, Claude can read this checkout's inbox from AutoMarket:
-
-```powershell
-python -X utf8 C:/governance-os/pipeline/cli.py team call --repo-root C:/governance-os --member claude team_wait
-```
-
-To verify a live exchange, send a question and have the other app answer with
-`reply_to` set to its ID. Read that answer through your own `team_wait`.
-A status call reports the store path if the two apps appear to see different inboxes.
-
-- Missing team tool: reopen the repository in the app and run `preflight`.
-- AGY not connected: refresh the workspace `pipeline-team` plugin and approve
-  the exact `mcp(pipeline-team/*)` permission.
-- Queued but unacknowledged: continue independent work; do not infer assent.
-- Store refusal: inspect the directory reported by the transport. POSIX uses
-  the Git common directory's `pipeline-team` entry. Windows uses a private
-  repository-specific directory under LocalAppData. Both require a private
-  database and sidecars.
-- Artifact refusal: run `review validate` and fix the reported binding, range,
-  identity, or evidence error.
+- Missing tool? Reopen the project. For AGY refresh the plugin and check
+  `mcp(pipeline-team/*)`.
+- Store refused? Check privacy of the database and sidecars at the reported
+  [store location](ARCHITECTURE.md).
+- Artifact refused? Run `review validate` and correct the reported field.
