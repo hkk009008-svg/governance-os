@@ -240,7 +240,7 @@ def model_is_current_author(model_id: str) -> bool:
 REVIEW_CATALOGS = {
     "claude": "https://platform.claude.com/docs/en/models/overview",
     "gpt": "https://developers.openai.com/api/docs/models",
-    "gemini": "https://ai.google.dev/gemini-api/docs/models",
+    "gemini": "https://aistudio.google.com/docs/models",
 }
 
 
@@ -252,7 +252,11 @@ def reviewer_id_is_eligible(model_id: str) -> bool:
         r"(?:gpt-|gemini-|claude-(?:[a-z]+-)?)[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*", model_id
     ):
         return False
-    if model_id.endswith(("-latest", "-low", "-medium", "-high", "-xhigh", "-thinking")):
+    # Effort belongs in the selection record, never in a reviewer ID.
+    if model_id.rsplit("-", 1)[-1] in {
+        "latest", "none", "minimal", "low", "medium", "high", "xhigh",
+        "max", "ultra", "persistent", "thinking",
+    }:
         return False
     family = model_family(model_id)
     return family in CURRENT_REVIEW_FAMILIES and model_id.startswith(f"{family}-")

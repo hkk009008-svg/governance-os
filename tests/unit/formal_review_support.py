@@ -12,7 +12,7 @@ CODEX_REVIEWER = "gpt-6.3-astra"
 def frontier_line(model_id: str, date: str) -> str:
     catalog = {
         "claude": "https://platform.claude.com/docs/en/models/overview",
-        "gemini": "https://ai.google.dev/gemini-api/docs/models",
+        "gemini": "https://aistudio.google.com/docs/models",
         "gpt": "https://developers.openai.com/api/docs/models",
     }[model_id.partition("-")[0]]
     return (

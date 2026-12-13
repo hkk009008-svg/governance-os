@@ -9,6 +9,7 @@ import ci_admission_gate as gate
 from formal_review_support import (
     AGY_REVIEWER,
     CLAUDE_REVIEWER,
+    CODEX_REVIEWER,
     add_report,
     add_request,
     commit,
@@ -199,6 +200,9 @@ def test_authority_change_without_report_is_blocked(tmp_path) -> None:
     ("codex", "gpt-5.6-sol", "claude", CLAUDE_REVIEWER, "GO"),
     ("codex", "gpt-5.6-sol", "agy", AGY_REVIEWER, "GO"),
     ("claude", "claude-sonnet-5", "agy", AGY_REVIEWER, "NITS"),
+    ("claude", "claude-sonnet-5", "codex", CODEX_REVIEWER, "GO"),
+    ("agy", AGY_REVIEWER, "codex", CODEX_REVIEWER, "GO"),
+    ("agy", AGY_REVIEWER, "claude", CLAUDE_REVIEWER, "GO"),
 ))
 def test_high_risk_cross_family_verdict_admits_exact_range(
     tmp_path, author, author_model, reviewer, reviewer_model, verdict,
@@ -217,6 +221,34 @@ def test_high_risk_cross_family_verdict_admits_exact_range(
     assert outcome.admitted, gate.render(outcome)
     assert set(outcome.authority_commits) == {candidate}
     assert [(c.path, c.verdict) for c in outcome.coverages] == [(report_path, verdict)]
+
+
+def test_agy_cannot_approve_with_effort_in_the_model_id(tmp_path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    candidate = commit(root, {"pipeline/control.py": "change"}, "candidate")
+    request, trigger = add_request(root, base, candidate, reviewer="agy")
+    _, tip = add_report(root, request, trigger, reviewer="agy", reviewer_model="gemini-9-pro-minimal")
+    outcome = gate.evaluate(root, base, tip)
+    assert not outcome.admitted and outcome.invalid_reports and not outcome.coverages
+
+
+@pytest.mark.parametrize("reviewer,model", (("agy", "gemini-9-pro-minimal"), ("claude", CLAUDE_REVIEWER)))
+def test_invalid_identity_cannot_clear_agy_failure(tmp_path, reviewer, model) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "change"}, "candidate")
+    request, trigger = add_request(root, base, head, reviewer="agy")
+    fail, failed = add_report(root, request, trigger, reviewer="agy", reviewer_model=AGY_REVIEWER, verdict="FAIL")
+    fix = commit(root, {"pipeline/control.py": "corrected"}, "fix")
+    request, trigger = add_request(root, head, fix, reviewer=reviewer, stamp="2026-09-02T10-02-00Z")
+    _, tip = add_report(
+        root, request, trigger, reviewer=reviewer, reviewer_model=model,
+        stamp="2026-09-02T10-03-00Z", supersedes=f"{fail}@{failed}",
+    )
+    outcome = gate.evaluate(root, base, tip)
+    assert not outcome.admitted and outcome.invalid_reports
+    assert [path for path, _ in outcome.blocking_failures] == [fail]
 
 
 def test_agy_fail_blocks_candidate_and_report_only_range(tmp_path) -> None:

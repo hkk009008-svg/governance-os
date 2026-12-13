@@ -14,10 +14,11 @@ verdict and the desktop task directly assigns the independent reviewer.
    use a different model family. Keep the reviewed range unchanged.
 2. Check the [OpenAI](https://developers.openai.com/api/docs/models),
    [Claude](https://platform.claude.com/docs/en/models/overview) or
-   [Gemini](https://ai.google.dev/gemini-api/docs/models) catalog,
+   [Gemini](https://aistudio.google.com/docs/models) catalog,
    account availability and results relevant to this task. Use the strongest
    available frontier model. Confirm the actual session ID and effort. Leave
-   the review open if you cannot verify the choice. Never relabel a session.
+   the review open if you cannot verify the choice. Use the exact catalog ID.
+   Record effort in its own Frontier field. Never append it to the ID.
 3. Use `bin/pipeline review accept` once. Record the actual reviewer model,
    verdict, findings and executed evidence. For GO or NITS include the
    [one selection line](verification-report-format.md) in the same Evidence

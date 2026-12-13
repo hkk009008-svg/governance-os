@@ -115,7 +115,9 @@ def test_frontier_reviewers_are_exact_and_independent():
         assert model.reviewer_id_is_eligible(chosen)
         assert model.model_family_matches_member(chosen, member)
         assert not model.models_are_current_review_pair(chosen, chosen)
-        for bad in (chosen.upper(), "codex-" + chosen, chosen + " ", chosen + "-high",
+        for suffix in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "thinking"):
+            assert not model.reviewer_id_is_eligible(f"{chosen}-{suffix}")
+        for bad in (chosen.upper(), "codex-" + chosen, chosen + " ",
                     chosen + "[1m]", chosen + "\u200b", chosen + "-latest"):
             assert not model.reviewer_id_is_eligible(bad)
     for stale in ("opus", "gpt-6.2-astra", "gpt-5.6-sol", "claude-fable-5-1", "gpt-unlisted-test",
