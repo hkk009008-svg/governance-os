@@ -7,6 +7,8 @@ import pytest
 
 import ci_admission_gate as gate
 from formal_review_support import (
+    AGY_REVIEWER,
+    CLAUDE_REVIEWER,
     add_report,
     add_request,
     commit,
@@ -193,16 +195,42 @@ def test_authority_change_without_report_is_blocked(tmp_path) -> None:
     assert not outcome.admitted
 
 
-def test_high_risk_cross_family_go_admits_exact_range(tmp_path) -> None:
+@pytest.mark.parametrize("author,author_model,reviewer,reviewer_model,verdict", (
+    ("codex", "gpt-5.6-sol", "claude", CLAUDE_REVIEWER, "GO"),
+    ("codex", "gpt-5.6-sol", "agy", AGY_REVIEWER, "GO"),
+    ("claude", "claude-sonnet-5", "agy", AGY_REVIEWER, "NITS"),
+))
+def test_high_risk_cross_family_verdict_admits_exact_range(
+    tmp_path, author, author_model, reviewer, reviewer_model, verdict,
+) -> None:
     root = tmp_path / "repo"
     base = init_repo(root)
     candidate = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
-    request_path, request_commit = add_request(root, base, candidate)
-    _report_path, report_commit = add_report(root, request_path, request_commit)
+    request_path, request_commit = add_request(
+        root, base, candidate, author=author, author_model=author_model, reviewer=reviewer,
+    )
+    report_path, report_commit = add_report(
+        root, request_path, request_commit, reviewer=reviewer, recipient=author,
+        reviewer_model=reviewer_model, verdict=verdict,
+    )
     outcome = gate.evaluate(root, base, report_commit)
-    assert outcome.admitted
+    assert outcome.admitted, gate.render(outcome)
     assert set(outcome.authority_commits) == {candidate}
-    assert len(outcome.coverages) == 1
+    assert [(c.path, c.verdict) for c in outcome.coverages] == [(report_path, verdict)]
+
+
+def test_agy_fail_blocks_candidate_and_report_only_range(tmp_path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    candidate = commit(root, {"pipeline/control.py": "bad\n"}, "candidate")
+    request, trigger = add_request(root, base, candidate, reviewer="agy")
+    path, report = add_report(
+        root, request, trigger, reviewer="agy", reviewer_model=AGY_REVIEWER, verdict="FAIL",
+    )
+    for start in (base, trigger):
+        outcome = gate.evaluate(root, start, report)
+        assert not outcome.admitted and not outcome.invalid_reports
+        assert [failure for failure, _ in outcome.blocking_failures] == [path]
 
 
 def test_gate_reuses_immutable_request_reads_only_for_one_evaluation(tmp_path, monkeypatch):

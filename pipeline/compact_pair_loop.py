@@ -37,16 +37,17 @@ def request_read_scope():
 
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+_MEMBER = "|".join(protocol_mailbox.APP_MEMBERS)
 REQUEST_RE = re.compile(
     r"coordination/mailbox/sent/"
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z-"
-    r"(?P<author>codex|claude|agy)-to-(?P<reviewer>codex|claude)-"
+    rf"(?P<author>{_MEMBER})-to-(?P<reviewer>{_MEMBER})-"
     r"verify-request\.md"
 )
 REPORT_RE = re.compile(
     r"coordination/mailbox/sent/"
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z-"
-    r"(?P<reviewer>codex|claude)-to-(?P<recipient>codex|claude|agy|all)-"
+    rf"(?P<reviewer>{_MEMBER})-to-(?P<recipient>{_MEMBER}|all)-"
     r"verification-report\.md"
 )
 MAX_EVENT_BYTES = 262_144

@@ -42,7 +42,7 @@ adapter handshakes without launching a model.
 
 ## 4. Formal review and admission
 
-`material-behavior` needs one non-author Codex or Claude review;
+`material-behavior` needs one independent review by another member.
 `high-risk-control` also needs different model families and explicit
 abuse-class analysis. The author publishes one exact-range `verify-request`
 and the reviewer one bound `verification-report` (GO, NITS, or FAIL), both

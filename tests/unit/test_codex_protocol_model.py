@@ -111,7 +111,7 @@ def test_family_prefix_table_fails_closed(tmp_path: Path) -> None:
 
 
 def test_frontier_reviewers_are_exact_and_independent():
-    for member, chosen in (("claude", CLAUDE_REVIEWER), ("codex", CODEX_REVIEWER)):
+    for member, chosen in (("claude", CLAUDE_REVIEWER), ("codex", CODEX_REVIEWER), ("agy", "gemini-9-pro")):
         assert model.reviewer_id_is_eligible(chosen)
         assert model.model_family_matches_member(chosen, member)
         assert not model.models_are_current_review_pair(chosen, chosen)
@@ -124,12 +124,13 @@ def test_frontier_reviewers_are_exact_and_independent():
         assert not model.models_are_current_review_pair("gemini-3.8-flash-high", stale)
 
 
-@pytest.mark.parametrize("selected", ["gpt-99.1-future", "claude-future-99-1"])
+@pytest.mark.parametrize("selected", ["gpt-99.1-future", "claude-future-99-1", "gemini-99-future"])
 def test_new_release_uses_per_review_evidence_without_a_policy_edit(selected):
     assert selected not in model.MODEL_ID_REGISTRY
     assert model.reviewer_id_is_eligible(selected)
     assert model.model_is_historical_reviewer(selected)
-    assert model.models_are_current_review_pair("gemini-3.8-flash-high", selected)
+    author = CODEX_REVIEWER if selected.startswith("gemini-") else "gemini-3.8-flash-high"
+    assert model.models_are_current_review_pair(author, selected)
     day = "2026-12-13"
     line = frontier_line(selected, day)
     assert model.selection_problem(selected, day, (line,)) is None
@@ -146,10 +147,11 @@ def test_new_release_uses_per_review_evidence_without_a_policy_edit(selected):
 
 def test_foreign_family_or_obsolete_pin_is_refused(tmp_path: Path) -> None:
     original = model.MODEL_FAMILIES_CONFIG.read_text(encoding="utf-8")
-    for bad in ('active_families = ["claude", "gemini"]',
-                'active_families = ["claude", "gpt"]\nactive_reviewer_models = ["gpt-5"]'):
+    for bad in ('active_families = ["claude", "gpt"]',
+                'active_families = ["claude", "gpt", "grok"]',
+                'active_families = ["claude", "gpt", "gemini"]\nactive_reviewer_models = ["gpt-5"]'):
         config = tmp_path / "invalid.toml"
-        config.write_text(original.replace('active_families = ["claude", "gpt"]', bad), encoding="utf-8")
+        config.write_text(original.replace('active_families = ["claude", "gpt", "gemini"]', bad), encoding="utf-8")
         with pytest.raises(RuntimeError, match="families|unexpected"):
             model.load_review_admission(config)
 

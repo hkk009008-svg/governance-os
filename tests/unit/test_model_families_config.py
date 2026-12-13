@@ -16,7 +16,7 @@ def test_config_is_loaded_and_is_an_authority_surface() -> None:
     )
     assert payload["schema_version"] == 1
     assert "config/" in ci_admission_gate.AUTHORITY_SURFACES
-    assert model.CURRENT_REVIEW_FAMILIES == {"claude", "gpt"}
+    assert model.CURRENT_REVIEW_FAMILIES == {"claude", "gpt", "gemini"}
 
 
 def test_author_and_retired_identity_tables_are_explicit() -> None:

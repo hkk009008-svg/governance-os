@@ -12,8 +12,9 @@ verdict and the desktop task directly assigns the independent reviewer.
 1. Read the committed request. Check the diff and reproduce the material
    evidence. For high-risk controls, assess the stated abuse classes and
    use a different model family. Keep the reviewed range unchanged.
-2. Check the [OpenAI](https://developers.openai.com/api/docs/models) or
-   [Claude](https://platform.claude.com/docs/en/models/overview) catalog,
+2. Check the [OpenAI](https://developers.openai.com/api/docs/models),
+   [Claude](https://platform.claude.com/docs/en/models/overview) or
+   [Gemini](https://ai.google.dev/gemini-api/docs/models) catalog,
    account availability and results relevant to this task. Use the strongest
    available frontier model. Confirm the actual session ID and effort. Leave
    the review open if you cannot verify the choice. Never relabel a session.

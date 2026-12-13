@@ -134,8 +134,8 @@ def load_review_admission(
     retired = unique_strings("retired_reviewer_models")
     if set(admission) != {"active_families", "active_author_models", "retired_reviewer_models"}:
         raise RuntimeError("unexpected review admission setting")
-    if active_families != {"claude", "gpt"} or not active_families <= set(prefixes.values()):
-        raise RuntimeError("review families must be Claude and GPT")
+    if active_families != set(MEMBER_MODEL_FAMILIES.values()) or not active_families <= set(prefixes.values()):
+        raise RuntimeError("review families must match the three desktop members")
     if not authors <= set(families):
         raise RuntimeError("active author models must be registered model IDs")
     if any(families.get(model) not in active_families for model in retired):
@@ -240,6 +240,7 @@ def model_is_current_author(model_id: str) -> bool:
 REVIEW_CATALOGS = {
     "claude": "https://platform.claude.com/docs/en/models/overview",
     "gpt": "https://developers.openai.com/api/docs/models",
+    "gemini": "https://ai.google.dev/gemini-api/docs/models",
 }
 
 
@@ -248,7 +249,7 @@ def reviewer_id_is_eligible(model_id: str) -> bool:
     if not model_is_current_author(model_id) or model_id in RETIRED_REVIEWER_IDS:
         return False
     if not re.fullmatch(
-        r"(?:gpt-|claude-(?:[a-z]+-)?)[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*", model_id
+        r"(?:gpt-|gemini-|claude-(?:[a-z]+-)?)[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*", model_id
     ):
         return False
     if model_id.endswith(("-latest", "-low", "-medium", "-high", "-xhigh", "-thinking")):
