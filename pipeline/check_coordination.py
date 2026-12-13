@@ -4,6 +4,17 @@
 Team conversation lives in the local SQLite transport.  This module only
 checks retained formal request/report files, including supersession and visible
 historical failures. Exact-range integration admission is a separate check.
+
+An artifact whose introduction commit is reachable from the integration
+tip (``origin/main``, else ``main``) is history and is judged by
+time-independent structure (``current_admission=False``): retiring a model
+from the admission config does not turn its committed requests and reports
+into corrupt state, and a FAIL it published stays visible. An approval not
+yet on that line is judged by the current rules, so its reviewer must be
+eligible today before the verdict can clear an earlier failure; one that
+replaces the reviewer policy itself is only recorded as unverified. Whether
+a verdict may admit today remains the admission gate's question, not this
+one.
 """
 
 from __future__ import annotations
@@ -18,7 +29,6 @@ from pathlib import Path
 import compact_pair_loop
 from codex_protocol_model import reviewer_id_is_eligible, selection_problem
 import git_runner
-import protocol_mailbox
 
 
 @dataclass(frozen=True)
@@ -120,6 +130,15 @@ def _immutable_bytes(root: Path, path: str, commit: str) -> bytes:
     current = _git(root, "cat-file", "blob", f"HEAD:{path}")
     introduced = _git(root, "cat-file", "blob", f"{commit}:{path}")
     if worktree != current:
+        if worktree.replace(b"\r\n", b"\n") == current:
+            # Still a refusal: only the remedy differs (docs/windows.md).
+            raise RuntimeError(
+                "formal artifact differs from committed HEAD only by CRLF line "
+                "endings (a checkout older than .gitattributes, or an editor); "
+                "with no new artifact staged, refresh it from the checkout root with "
+                "git rm -r -q --cached coordination/mailbox/sent, then "
+                "git checkout HEAD -- coordination/mailbox/sent"
+            )
         raise RuntimeError("formal artifact differs from committed HEAD")
     if current != introduced:
         raise RuntimeError("formal artifact changed after publication")
@@ -310,8 +329,21 @@ def run(
     *,
     review_state: VerifyReviewState | None = None,
 ) -> list[CoordIssue]:
-    root = Path(coord_root).resolve().parent
-    state = review_state or inspect_verify_review_state(root)
+    coordination = Path(coord_root).resolve()
+    if review_state is None and (
+        coordination.name != "coordination" or not coordination.is_dir()
+    ):
+        # Inspecting the parent of some other directory finds no artifacts
+        # and would report a valid state that was never checked.
+        return [
+            CoordIssue(
+                str(coord_root),
+                "invalid_coordination_root",
+                "FATAL",
+                "not an existing coordination directory; pass the repository with --repo-root",
+            )
+        ]
+    state = review_state or inspect_verify_review_state(coordination.parent)
     issues: list[CoordIssue] = []
     if state.problem:
         issues.append(
@@ -363,13 +395,22 @@ def run(
 def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
-        description="Check current durable formal-review state."
+        prog="bin/pipeline check coordination",
+        description="Check current durable formal-review state.",
     )
-    parser.add_argument(
-        "--root", default=str(repo_root / "coordination"), help="coordination directory"
+    location = parser.add_mutually_exclusive_group()
+    location.add_argument(
+        "--repo-root", type=Path, help="repository to check (default: this checkout)"
+    )
+    location.add_argument(
+        "--root", type=Path, help="the repository's coordination directory (older form)"
     )
     arguments = parser.parse_args(argv)
-    issues = run(arguments.root)
+    if arguments.root is not None:
+        coordination = arguments.root
+    else:
+        coordination = (arguments.repo_root or repo_root) / "coordination"
+    issues = run(coordination)
     for issue in issues:
         print(f"{issue.severity}: {issue.path}: {issue.message}")
     fatals = sum(issue.severity == "FATAL" for issue in issues)

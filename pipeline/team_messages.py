@@ -5,29 +5,36 @@ import json
 import re
 import sqlite3
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 
 from team_store import (
-    CAPABILITIES, MAX_BODY_BYTES, MAX_FOCUS_BYTES, MAX_HANDOFF_BYTES,
-    MAX_IDEMPOTENCY_KEY_BYTES, MAX_READ_LIMIT, MAX_MESSAGE_ID, MAX_STATUS_SENT,
-    MAX_WAIT_SECONDS, MEMBERS, POLL_INTERVAL_SECONDS, RECIPIENTS,
-    STATUS_SENT_DEFAULT, Store, TeamError, now,
+    CAPABILITIES, IDEMPOTENCY_KEY_PATTERN, MAX_BODY_BYTES, MAX_FOCUS_BYTES,
+    MAX_HANDOFF_BYTES, MAX_READ_LIMIT, MAX_MESSAGE_ID, MAX_STATUS_SENT,
+    MAX_WAIT_SECONDS, MEMBERS, POLL_INTERVAL_SECONDS, READ_LIMIT_DEFAULT,
+    RECIPIENTS, STATUS_SENT_DEFAULT, UNREAD_SQL, Store, TeamError, bounded_int,
+    now, unread_state,
 )
 
 
-_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_KEY_RE = re.compile(IDEMPOTENCY_KEY_PATTERN)
 _STATUS_PREVIEW_BYTES = 256
 _INBOUND_SQL = (
     "SELECT id FROM messages WHERE id>? AND sender!=? "
     "AND (recipient=? OR recipient='all') ORDER BY id LIMIT ?"
 )
-# Addressed to the member and not yet acknowledged; parameters are the member
-# name three times.
-_UNREAD_SQL = (
-    "FROM messages m WHERE m.sender!=? AND (m.recipient=? OR m.recipient='all') "
-    "AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.member=?)"
-)
+# Every C0/C1 control (tab and DEL included) and the Unicode line and paragraph
+# separators. str.splitlines() breaks only on characters of these categories,
+# and terminal escape sequences start with one.
+_CONTROL_CATEGORIES = frozenset(("Cc", "Zl", "Zp"))
+
+
+def _utf8_size(value: str, label: str) -> int:
+    try:
+        return len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise TeamError(f"{label} must be valid UTF-8 text") from exc
 
 
 class Team:
@@ -47,23 +54,18 @@ class Team:
 
     @staticmethod
     def _validate_key(key: str) -> str:
+        # The pattern is ASCII-only, so its length bound is the byte bound.
         if not isinstance(key, str) or _KEY_RE.fullmatch(key) is None:
             raise TeamError(
                 "idempotency_key must be 1-128 ASCII letters, digits, '.', '_', ':', or '-'"
             )
-        if len(key.encode()) > MAX_IDEMPOTENCY_KEY_BYTES:
-            raise TeamError("idempotency_key exceeds the byte limit")
         return key
 
     @staticmethod
     def _validate_body(body: str) -> str:
         if not isinstance(body, str) or not body.strip() or "\x00" in body:
             raise TeamError("body must be nonempty UTF-8 text without NUL bytes")
-        try:
-            size = len(body.encode("utf-8"))
-        except UnicodeEncodeError as exc:
-            raise TeamError("body must be valid UTF-8 text") from exc
-        if size > MAX_BODY_BYTES:
+        if _utf8_size(body, "body") > MAX_BODY_BYTES:
             raise TeamError(f"body exceeds {MAX_BODY_BYTES} UTF-8 bytes")
         return body
 
@@ -77,13 +79,8 @@ class Team:
         if recipient == self.member:
             raise TeamError("recipient must be another member or all")
         body, key = self._validate_body(body), self._validate_key(idempotency_key)
-        if reply_to is not None and (
-            isinstance(reply_to, bool) or not isinstance(reply_to, int)
-            or not 1 <= reply_to <= MAX_MESSAGE_ID
-        ):
-            raise TeamError(
-                f"reply_to must be a message id from 1 to {MAX_MESSAGE_ID}"
-            )
+        if reply_to is not None:
+            bounded_int(reply_to, "reply_to", 1, MAX_MESSAGE_ID)
         with self.store.session() as connection:
             if reply_to is not None:
                 original = connection.execute(
@@ -118,15 +115,8 @@ class Team:
 
     @staticmethod
     def _validate_read(after_id: int, limit: int, wait_seconds: float) -> None:
-        if (
-            isinstance(after_id, bool) or not isinstance(after_id, int)
-            or not 0 <= after_id <= MAX_MESSAGE_ID
-        ):
-            raise TeamError(
-                f"after_id must be an integer from 0 to {MAX_MESSAGE_ID}"
-            )
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_READ_LIMIT:
-            raise TeamError(f"limit must be an integer from 1 to {MAX_READ_LIMIT}")
+        bounded_int(after_id, "after_id", 0, MAX_MESSAGE_ID)
+        bounded_int(limit, "limit", 1, MAX_READ_LIMIT)
         if isinstance(wait_seconds, bool) or not isinstance(wait_seconds, (int, float)):
             raise TeamError("wait_seconds must be a finite number")
         if not 0 <= float(wait_seconds) <= MAX_WAIT_SECONDS:
@@ -141,7 +131,14 @@ class Team:
         )
 
     def _acknowledge(self, connection: sqlite3.Connection, after_id: int) -> None:
-        """Check ``after_id`` against the log, then record acknowledgement through it."""
+        """Check ``after_id`` against the log, then record acknowledgement through it.
+
+        Cursor state belongs to the member label, not to one session: the
+        frontier is the highest id ever returned to any session of the label.
+        A cursor may not pass an addressed, unacknowledged message above that
+        frontier, which no session of the label has been returned yet. Messages
+        at or below it may be acknowledged by any session of the label.
+        """
         high_water = connection.execute(
             "SELECT COALESCE(MAX(id),0) FROM messages"
         ).fetchone()[0]
@@ -154,7 +151,7 @@ class Team:
         frontier = frontier_row["message_id"] if frontier_row else 0
         if after_id > frontier:
             skipped = connection.execute(
-                f"SELECT m.id {_UNREAD_SQL} AND m.id>? AND m.id<=? ORDER BY m.id LIMIT 1",
+                f"SELECT m.id {UNREAD_SQL} AND m.id>? AND m.id<=? ORDER BY m.id LIMIT 1",
                 (self.member, self.member, self.member, frontier, after_id),
             ).fetchone()
             if skipped is not None:
@@ -217,7 +214,8 @@ class Team:
             return self._deliverable(connection, after_id, limit)
 
     def wait(
-        self, *, after_id: int = 0, limit: int = 50, wait_seconds: float = 0
+        self, *, after_id: int = 0, limit: int = READ_LIMIT_DEFAULT,
+        wait_seconds: float = 0,
     ) -> dict:
         """Acknowledge through ``after_id`` and return the later log slice.
 
@@ -244,14 +242,26 @@ class Team:
 
     @staticmethod
     def _validate_note(value: object, label: str, limit: int, *, one_line: bool) -> str | None:
+        """Accept text without control characters; a multi-line note keeps \\n and \\t."""
         if value is None:
             return None
         if not isinstance(value, str) or "\x00" in value:
             raise TeamError(f"{label} must be UTF-8 text without NUL bytes")
-        if one_line and ("\n" in value or "\r" in value):
-            raise TeamError(f"{label} must be one line")
-        if len(value.encode("utf-8")) > limit:
+        if not one_line:
+            # A Windows line break is a line break; a lone CR stays refused.
+            value = value.replace("\r\n", "\n")
+        if _utf8_size(value, label) > limit:
             raise TeamError(f"{label} exceeds {limit} UTF-8 bytes")
+        allowed = "" if one_line else "\n\t"
+        if any(
+            char not in allowed and unicodedata.category(char) in _CONTROL_CATEGORIES
+            for char in value
+        ):
+            raise TeamError(
+                f"{label} must be one line of text without control characters"
+                if one_line else
+                f"{label} must be text without control characters other than newline and tab"
+            )
         return value.strip()
 
     def status(
@@ -268,22 +278,22 @@ class Team:
         (read back by this member's next session) are self-declared notes; an
         empty string clears one and None leaves it unchanged.
         """
-        if message_id is not None and (
-            isinstance(message_id, bool) or not isinstance(message_id, int)
-            or not 1 <= message_id <= MAX_MESSAGE_ID
-        ):
-            raise TeamError(f"message_id must be an integer from 1 to {MAX_MESSAGE_ID}")
+        if message_id is not None:
+            bounded_int(message_id, "message_id", 1, MAX_MESSAGE_ID)
         if sent_limit is None:
             sent_limit = STATUS_SENT_DEFAULT
-        elif (
-            isinstance(sent_limit, bool) or not isinstance(sent_limit, int)
-            or not 1 <= sent_limit <= MAX_STATUS_SENT
-        ):
-            raise TeamError(f"sent_limit must be an integer from 1 to {MAX_STATUS_SENT}")
+        else:
+            bounded_int(sent_limit, "sent_limit", 1, MAX_STATUS_SENT)
         focus = self._validate_note(focus, "focus", MAX_FOCUS_BYTES, one_line=True)
         handoff = self._validate_note(handoff, "handoff", MAX_HANDOFF_BYTES, one_line=False)
-        self.store.touch(self.member, self.instance_id, focus=focus, handoff=handoff)
         with self.store.session() as connection:
+            # One write transaction from the first statement: the activity
+            # record, the ownership check, and every read share one snapshot,
+            # and a refused call rolls the notes back with everything else.
+            connection.execute("BEGIN IMMEDIATE")
+            self.store.record_activity(
+                connection, self.member, self.instance_id, focus=focus, handoff=handoff
+            )
             if message_id is not None and connection.execute(
                 "SELECT id FROM messages WHERE id=? AND sender=?",
                 (message_id, self.member),
@@ -292,25 +302,16 @@ class Team:
             observed = {row["name"]: row for row in connection.execute(
                 "SELECT name,capabilities,last_seen,focus,handoff FROM members"
             )}
+            unread = unread_state(connection)
             members = []
             for name in MEMBERS:
                 row = observed.get(name)
-                pending = connection.execute(
-                    f"SELECT count(*) AS n {_UNREAD_SQL}", (name, name, name)
-                ).fetchone()["n"]
                 members.append({
                     "name": name, "last_seen": row["last_seen"] if row else None,
                     "capabilities": json.loads(row["capabilities"]) if row else list(CAPABILITIES[name]),
-                    "pending": pending,
+                    "pending": unread[name]["pending"],
                     "focus": row["focus"] if row else "",
                 })
-            next_unread = connection.execute(
-                f"SELECT MIN(m.id) AS id {_UNREAD_SQL}",
-                (self.member, self.member, self.member),
-            ).fetchone()["id"]
-            high_water = connection.execute(
-                "SELECT COALESCE(MAX(id),0) FROM messages"
-            ).fetchone()[0]
             if message_id is not None:
                 ids = [message_id]
             else:
@@ -332,8 +333,8 @@ class Team:
         own = observed.get(self.member)
         return {
             "member": self.member, "members": members,
-            "next_unread_id": next_unread,
-            "resume_cursor": high_water if next_unread is None else next_unread - 1,
+            "next_unread_id": unread[self.member]["next_unread_id"],
+            "resume_cursor": unread[self.member]["resume_cursor"],
             "handoff": own["handoff"] if own else "",
             "sent": sent,
             "store": str(self.store_path),

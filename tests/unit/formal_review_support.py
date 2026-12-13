@@ -14,6 +14,8 @@ def frontier_line(model_id: str, date: str) -> str:
         "claude": "https://platform.claude.com/docs/en/models/overview",
         "gemini": "https://aistudio.google.com/docs/models",
         "gpt": "https://developers.openai.com/api/docs/models",
+        # One named unregistered family, so a mistyped prefix still fails.
+        "future": "https://unregistered.invalid/models",
     }[model_id.partition("-")[0]]
     return (
         f"Frontier: {date} | {model_id} | {catalog} | high | "
@@ -24,6 +26,11 @@ def frontier_line(model_id: str, date: str) -> str:
 def init_repo(root: Path) -> str:
     root.mkdir(parents=True, exist_ok=True)
     git(root, "init", "-q")
+    # Formal artifacts are compared byte for byte with their blobs. Pin
+    # conversion off in the repository itself so a developer's global or
+    # system core.autocrlf (Git for Windows sets it) cannot reach fixtures or
+    # the checkouts and merges test bodies run.
+    git(root, "config", "core.autocrlf", "false")
     git(root, "config", "user.email", "test@example.com")
     git(root, "config", "user.name", "Test")
     (root / "coordination/mailbox/sent").mkdir(parents=True)
@@ -42,7 +49,7 @@ def commit(root: Path, files: dict[str, str], message: str) -> str:
     for relative, content in files.items():
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8", newline="\n")
+        path.write_bytes(content.encode("utf-8"))  # LF on every platform
         git(root, "add", "--", relative)
     git(root, "commit", "-q", "-m", message)
     return git(root, "rev-parse", "HEAD")

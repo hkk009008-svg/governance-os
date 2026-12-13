@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import stat
 import sys
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -16,6 +15,7 @@ from pathlib import Path, PurePosixPath
 
 import codex_protocol_model
 import git_runner
+import safe_io
 import protocol_mailbox
 
 
@@ -50,7 +50,9 @@ REPORT_RE = re.compile(
     rf"(?P<reviewer>{_MEMBER})-to-(?P<recipient>{_MEMBER}|all)-"
     r"verification-report\.md"
 )
-MAX_EVENT_BYTES = 262_144
+MAX_EVENT_BYTES = protocol_mailbox.MAX_EVENT_BYTES
+# Finding refs written now must name a full object ID (SHA-1 or SHA-256).
+_FINDING_REF_COMMIT_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 MATERIAL_BEHAVIOR_RISK = "material-behavior"
 HIGH_RISK_CONTROL = "high-risk-control"
 ABUSE_ASSESSMENT_BOUND_TO_REQUEST = "bound-to-request"
@@ -155,32 +157,18 @@ def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
 
 
 def _read_regular(root: Path, path: str) -> bytes:
-    current = root.resolve()
-    for component in PurePosixPath(path).parts[:-1]:
-        current /= component
-        if current.is_symlink():
-            raise CompactPairError("artifact path traverses a symlink")
-    descriptor = os.open(
-        root / path,
-        # Compare the exact artifact size before decoding, including CRLF on Windows.
-        os.O_RDONLY | getattr(os, "O_BINARY", 0)
-        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
-    )
+    """Exact bytes of one bounded regular artifact, refusing links on every platform.
+
+    ``safe_io`` opens with ``O_BINARY`` so the size and bytes compared are the
+    committed ones (no CRLF translation on Windows) and with ``O_NOFOLLOW``;
+    it refuses a linked parent or a Windows reparse point and requires the
+    file to keep its identity and size while it is read.
+    """
+
     try:
-        before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_EVENT_BYTES:
-            raise CompactPairError("artifact is not one bounded regular file")
-        raw = os.read(descriptor, before.st_size + 1)
-        after = os.fstat(descriptor)
-        if len(raw) != before.st_size or (
-            before.st_dev,
-            before.st_ino,
-            before.st_size,
-        ) != (after.st_dev, after.st_ino, after.st_size):
-            raise CompactPairError("artifact changed while reading")
-        return raw
-    finally:
-        os.close(descriptor)
+        return safe_io.read_regular_bytes(root, path, max_bytes=MAX_EVENT_BYTES)
+    except safe_io.SafeIOError as exc:
+        raise CompactPairError(str(exc)) from exc
 
 
 def _decode(raw: bytes, label: str) -> str:
@@ -190,6 +178,30 @@ def _decode(raw: bytes, label: str) -> str:
         return raw.decode("utf-8", "strict")
     except UnicodeDecodeError as exc:
         raise CompactPairError(f"{label} is not UTF-8") from exc
+
+
+def _artifact_blocks(raw: bytes, path: str, label: str) -> tuple[str, list[str], list[str]]:
+    """Return the text, the header field lines, and the section lines.
+
+    The envelope must match the filename, and lines break at LF only (see
+    ``protocol_mailbox.event_lines``). Header fields are the lines between
+    the four envelope lines and the first ``## `` heading; a ``Label: `` line
+    inside Outcome, Findings or Evidence is quoted text, never a binding.
+    """
+
+    text = _decode(raw, label)
+    try:
+        protocol_mailbox.validate_event_envelope_bytes(
+            raw, path, kinds=protocol_mailbox.FORMAL_REVIEW_KINDS
+        )
+        lines = protocol_mailbox.event_lines(text)
+    except protocol_mailbox.EnvelopeError as exc:
+        raise CompactPairError(f"{label} {exc}") from exc
+    sections = next(
+        (index for index in range(4, len(lines)) if lines[index].startswith("## ")),
+        len(lines),
+    )
+    return text, lines[4:sections], lines[sections:]
 
 
 def _field(lines: list[str], label: str, *, optional: bool = False) -> str | None:
@@ -240,6 +252,12 @@ def _abuse_entries(lines: list[str], required: bool) -> tuple[str, ...]:
     return entries
 
 
+def _formal_profile(risk_class: str) -> codex_protocol_model.ReviewProfile:
+    if risk_class not in {MATERIAL_BEHAVIOR_RISK, HIGH_RISK_CONTROL}:
+        raise CompactPairError("formal review risk must be material-behavior or high-risk-control")
+    return codex_protocol_model.review_profile_for(risk_class)
+
+
 def _parse_request_bytes(root: Path, path: str, raw: bytes, trigger_commit: str) -> VerifyRequest:
     match = REQUEST_RE.fullmatch(path)
     if match is None:
@@ -249,24 +267,18 @@ def _parse_request_bytes(root: Path, path: str, raw: bytes, trigger_commit: str)
     )
     if route_problem:
         raise CompactPairError(route_problem)
-    text = _decode(raw, "verify-request")
-    lines = text.splitlines()
-    if _field(lines, "Event type") != "verify-request":
+    text, header, sections = _artifact_blocks(raw, path, "verify-request")
+    if _field(header, "Event type") != "verify-request":
         raise CompactPairError("Event type must be verify-request")
     if _envelope_sender(text) != match.group("author"):
         raise CompactPairError("request envelope sender does not match filename")
-    base = str(_field(lines, "Reviewed base"))
-    head = str(_field(lines, "Reviewed head"))
+    base = str(_field(header, "Reviewed base"))
+    head = str(_field(header, "Reviewed head"))
     if SHA_RE.fullmatch(base) is None or SHA_RE.fullmatch(head) is None:
         raise CompactPairError("Reviewed base/head must be full lowercase commit SHAs")
-    risk_class = str(_field(lines, "Risk class"))
-    try:
-        profile = codex_protocol_model.review_profile_for(risk_class)
-    except ValueError as exc:
-        raise CompactPairError(str(exc)) from exc
-    if risk_class not in {MATERIAL_BEHAVIOR_RISK, HIGH_RISK_CONTROL}:
-        raise CompactPairError("formal review risk must be material-behavior or high-risk-control")
-    outcome_lines = _section(lines, "## Outcome") or []
+    risk_class = str(_field(header, "Risk class"))
+    profile = _formal_profile(risk_class)
+    outcome_lines = _section(sections, "## Outcome") or []
     outcome = "\n".join(outcome_lines).strip()
     if not outcome:
         raise CompactPairError("Outcome must be nonempty")
@@ -276,22 +288,35 @@ def _parse_request_bytes(root: Path, path: str, raw: bytes, trigger_commit: str)
         reviewed_base=base,
         reviewed_head=head,
         author_member=match.group("author"),
-        author_model=str(_field(lines, "Author model")),
+        author_model=str(_field(header, "Author model")),
         reviewer_member=match.group("reviewer"),
         risk_class=risk_class,
         abuse_class_assessment=_abuse_entries(
-            lines, required=profile.requires_abuse_class_assessment
+            sections, required=profile.requires_abuse_class_assessment
         ),
         outcome=outcome,
     )
 
 
+def _author_admission_violations(request: VerifyRequest) -> list[str]:
+    """The one time-dependent request rule: is the author model admitted today."""
+
+    if codex_protocol_model.model_is_current_author(request.author_model):
+        return []
+    return ["Author model is not currently admitted"]
+
+
 def validate_request_candidate(
     root: Path, request: VerifyRequest, *, current_admission: bool = True
 ) -> list[str]:
-    violations: list[str] = []
-    if current_admission and not codex_protocol_model.model_is_current_author(request.author_model):
-        violations.append("Author model is not currently admitted")
+    """Rules for a parsed request; ``current_admission=False`` judges structure only.
+
+    Structure (member/model family binding, abuse-class scope, an exact
+    strict-ancestor range) never depends on time. Whether the author model is
+    admitted today does, so a historical judgement leaves it out.
+    """
+
+    violations = _author_admission_violations(request) if current_admission else []
     if not codex_protocol_model.model_family_matches_member(
         request.author_model, request.author_member
     ):
@@ -332,16 +357,35 @@ def parse_verify_request_structure(
 
 
 def parse_verify_request(
-    root: Path, request_path: str | os.PathLike[str], trigger_commit: str,
-    *, current_admission: bool = True,
+    root: Path,
+    request_path: str | os.PathLike[str],
+    trigger_commit: str,
+    *,
+    current_admission: bool = True,
 ) -> VerifyRequest:
+    """Parse and validate a committed request at its trigger commit.
+
+    With ``current_admission=False`` the author model need not be admitted
+    today; every structural and placement rule still applies. Only requests
+    that passed structure and placement are cached, the admission mode is
+    part of the cache key, and a cached read is handed to a caller that needs
+    current admission only after the author model's admission is checked
+    again.
+    """
+
     root = root.resolve()
     key = (root, str(request_path), trigger_commit, current_admission)
     reads = _request_reads.get()
     if reads is not None and key in reads:
-        return reads[key]
+        cached = reads[key]
+        admission = _author_admission_violations(cached) if current_admission else []
+        if admission:
+            raise CompactPairError("; ".join(admission))
+        return cached
     request = parse_verify_request_structure(root, request_path, trigger_commit)
-    violations = validate_request_candidate(root, request, current_admission=current_admission)
+    violations = validate_request_candidate(
+        root, request, current_admission=current_admission
+    )
     parents = _git(root, "show", "-s", "--format=%P", request.trigger_commit).decode().split()
     changed = _git(
         root,
@@ -386,10 +430,18 @@ def _object_exists(root: Path, commit: str, path: str) -> bool:
     return result.returncode == 0
 
 
-def _require_path_references_resolve(
-    root: Path, references: Sequence[str], *, reviewed_root: Path | None = None
-) -> None:
-    """Refuse to compose a `path@commit` reference whose object does not exist.
+def _resolution_hint(root: Path, revision: str) -> str:
+    if not revision:
+        return ""
+    try:
+        resolved = _resolve_rev(root, revision, "finding ref")
+    except CompactPairError:
+        return ""
+    return f". '{revision}' resolves to {resolved} now; cite that only if it is the commit you mean"
+
+
+def _require_path_references_resolve(root: Path, references: Sequence[str]) -> None:
+    """Refuse a new `path@commit` reference that is not an existing object at a full commit.
 
     Canonical shape was the only check, and shape is satisfied by any forty hex
     characters. Three references were composed in one session that were
@@ -397,33 +449,37 @@ def _require_path_references_resolve(
     transcribing, and the shape check accepted both. A reference is the one part
     of a request a reader cannot verify by reading the request, so a fabricated
     one is worse than a missing one — it reads as provenance and resolves to
-    nothing.
+    nothing. For the same reason the commit must be a full lowercase object ID
+    and must peel to a commit: `HEAD`, a branch name or an abbreviation means
+    something else once history moves, and a tree ID is not a commit.
 
-    Deliberately only at compose time, not in the shared parser. Of 581
-    `path@commit` references across committed events, 23 no longer resolve
-    because the history they named was rewritten. Those are frozen artifacts and
-    re-judging them would turn the historical-report gate in `ci_smoke` red for
-    events nobody can now amend. New references are the ones an author can still
-    get right, and this is where they are written.
+    Deliberately only for new writes (compose, the fixed writer, and `review
+    validate`), never in the shared parser. Of 581 `path@commit` references
+    across committed events, 23 no longer resolve because the history they
+    named was rewritten. Those are frozen artifacts and re-judging them would
+    turn coordination checks red for events nobody can now amend. New
+    references are the ones an author can still get right.
 
-    Either root satisfies it. A cross-repository review may cite evidence from
-    the reviewed repository or from this one, and a fabricated commit resolves in
-    neither, so accepting both keeps the check free of false refusals without
-    weakening it.
-
-    A `sha256:` digest is not checked, because nothing here holds the bytes it
-    digests. That is a real gap and the reason it stays a gap is worth stating:
-    the third bad reference of that session was a digest naming the wrong
-    document, and this guard would not have caught it.
+    An entry without `@` (a bare `sha256:` digest or a note) is not checked,
+    because nothing here holds the bytes it names. That is a real gap and the
+    reason it stays a gap is worth stating: the third bad reference of that
+    session was a digest naming the wrong document, and this guard would not
+    have caught it.
     """
-    candidates = (root, reviewed_root) if reviewed_root else (root,)
     for reference in references:
-        if "@" not in reference or reference.startswith("sha256:"):
+        if "@" not in reference:
             continue
         path, _, commit = reference.rpartition("@")
-        if not path or not commit:
-            continue
-        if any(_object_exists(candidate, commit, path) for candidate in dict.fromkeys(candidates)):
+        if (
+            not path
+            or path.startswith("sha256:")
+            or _FINDING_REF_COMMIT_RE.fullmatch(commit) is None
+        ):
+            raise CompactPairError(
+                f"finding ref must be path@<full lowercase commit ID>: {reference}"
+                + _resolution_hint(root, commit)
+            )
+        if _object_exists(root, f"{commit}^{{commit}}", path):
             continue
         raise CompactPairError(
             f"finding ref names an object that does not exist: {reference}. "
@@ -431,6 +487,44 @@ def _require_path_references_resolve(
             "reading it, so a well-formed one that resolves to nothing reads as "
             "provenance and is not. Verify the commit and path before citing them."
         )
+
+
+def _finding_ref_entries(sections: list[str]) -> tuple[str, ...] | None:
+    """The `## Finding Refs` bullets of a new artifact, or None without the section."""
+
+    body = _section(sections, "## Finding Refs", optional=True)
+    if body is None:
+        return None
+    if any(line.strip() and not line.startswith("- ") for line in body):
+        raise CompactPairError("Finding Refs accepts only bullet entries")
+    entries = tuple(line[2:].strip() for line in body if line.startswith("- "))
+    if any(not entry for entry in entries):
+        raise CompactPairError("Finding Refs bullets must be nonempty")
+    return entries
+
+
+_SELF_CHECK_STAMP = "0000-00-00T00-00-00Z"
+
+
+def _parse_composed_request(
+    root: Path, body: str, author_member: str, reviewer_member: str
+) -> tuple[VerifyRequest, tuple[str, ...]]:
+    """Parse a composed body inside the envelope the fixed writer will add."""
+
+    path = (
+        f"coordination/mailbox/sent/{_SELF_CHECK_STAMP}-"
+        f"{author_member}-to-{reviewer_member}-verify-request.md"
+    )
+    raw = protocol_mailbox.event_bytes(
+        _SELF_CHECK_STAMP, author_member, reviewer_member, "compose self-check", body
+    )
+    try:
+        request = _parse_request_bytes(root, path, raw, "")
+        _text, _header, sections = _artifact_blocks(raw, path, "verify-request")
+        references = _finding_ref_entries(sections) or ()
+    except CompactPairError as exc:
+        raise CompactPairError(f"composed request does not parse back: {exc}") from exc
+    return request, references
 
 
 def compose_request(
@@ -445,7 +539,6 @@ def compose_request(
     outcome: str,
     abuse_assessments: Sequence[str] = (),
     finding_refs: Sequence[str] = (),
-    reviewed_repository: Path | None = None,
 ) -> str:
     root = root.resolve()
     problem = protocol_mailbox.formal_review_route_problem(
@@ -453,9 +546,7 @@ def compose_request(
     )
     if problem:
         raise CompactPairError(problem)
-    profile = codex_protocol_model.review_profile_for(risk_class)
-    if risk_class not in {MATERIAL_BEHAVIOR_RISK, HIGH_RISK_CONTROL}:
-        raise CompactPairError("formal review risk must be material-behavior or high-risk-control")
+    profile = _formal_profile(risk_class)
     if not codex_protocol_model.model_is_current_author(author_model):
         raise CompactPairError("Author model is not currently admitted")
     if not codex_protocol_model.model_family_matches_member(author_model, author_member):
@@ -476,7 +567,9 @@ def compose_request(
     references = tuple(item.strip() for item in finding_refs if item.strip())
     if len(references) != len(set(references)):
         raise CompactPairError("finding refs must be unique")
-    _require_path_references_resolve(root, references, reviewed_root=reviewed_repository)
+    if any("\n" in item or "\r" in item for item in (*assessments, *references)):
+        raise CompactPairError("Abuse Class Assessment and finding ref entries must be one line each")
+    _require_path_references_resolve(root, references)
     lines = [
         "Event type: verify-request",
         f"Reviewed base: {base}",
@@ -494,16 +587,33 @@ def compose_request(
     if references:
         lines += ["", "## Finding Refs", ""]
         lines += [f"- {item}" for item in references]
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    # Refuse here what the writer and the gate would refuse later, and an
+    # Outcome that opens a list section the checks above never saw.
+    parsed, parsed_references = _parse_composed_request(
+        root, body, author_member, reviewer_member
+    )
+    if parsed.abuse_class_assessment != assessments or parsed_references != references:
+        raise CompactPairError(
+            "composed request does not parse back: the Outcome must not open an "
+            "Abuse Class Assessment or Finding Refs section"
+        )
+    return body
 
 
-def _report_reference(root: Path, value: str, label: str) -> tuple[str, str]:
+def _artifact_reference(
+    value: str, pattern: re.Pattern[str], label: str, noun: str
+) -> tuple[str, str]:
+    """Split a `path@commit` binding exactly as the artifact bytes spell it.
+
+    No path normalisation: an absolute, backslash, dotted or otherwise
+    non-canonical spelling is refused on every platform, so the same
+    committed bytes bind the same artifact in every checkout.
+    """
+
     path, separator, commit = value.rpartition("@")
-    if not separator:
-        raise CompactPairError(f"{label} must bind report-path@commit")
-    path = _repo_path(root, path)
-    if REPORT_RE.fullmatch(path) is None or SHA_RE.fullmatch(commit) is None:
-        raise CompactPairError(f"{label} must name a canonical report at a full commit")
+    if not separator or pattern.fullmatch(path) is None or SHA_RE.fullmatch(commit) is None:
+        raise CompactPairError(f"{label} must bind a canonical {noun}@commit")
     return path, commit
 
 
@@ -516,46 +626,44 @@ def _parse_report_bytes(root: Path, path: str, raw: bytes) -> VerificationReport
     )
     if problem:
         raise CompactPairError(problem)
-    text = _decode(raw, "verification-report")
-    lines = text.splitlines()
-    if _field(lines, "Event type") != "verification-report":
+    text, header, sections = _artifact_blocks(raw, path, "verification-report")
+    if _field(header, "Event type") != "verification-report":
         raise CompactPairError("Event type must be verification-report")
     if _envelope_sender(text) != match.group("reviewer"):
         raise CompactPairError("report envelope sender does not match filename")
-    verdict = str(_field(lines, "VERDICT"))
+    verdict = str(_field(header, "VERDICT"))
     if verdict not in VALID_VERDICTS:
         raise CompactPairError("VERDICT must be GO, NITS, or FAIL")
-    request_value = str(_field(lines, "Verification request"))
-    request_path, separator, request_commit = request_value.rpartition("@")
-    request_path = _repo_path(root, request_path)
-    if (
-        not separator
-        or REQUEST_RE.fullmatch(request_path) is None
-        or SHA_RE.fullmatch(request_commit) is None
-    ):
-        raise CompactPairError("Verification request must bind a canonical request@commit")
-    supersedes_value = _field(lines, "Supersedes", optional=True)
+    request_path, request_commit = _artifact_reference(
+        str(_field(header, "Verification request")),
+        REQUEST_RE,
+        "Verification request",
+        "request",
+    )
+    supersedes_value = _field(header, "Supersedes", optional=True)
     supersedes = (
-        _report_reference(root, str(supersedes_value), "Supersedes")
+        _artifact_reference(str(supersedes_value), REPORT_RE, "Supersedes", "report")
         if supersedes_value is not None
         else None
     )
-    findings = "\n".join(_section(lines, "## Findings") or []).strip()
+    findings = "\n".join(_section(sections, "## Findings") or []).strip()
     if not findings:
         raise CompactPairError("Findings must be nonempty")
-    evidence = tuple(line for line in (_section(lines, "## Evidence", optional=True) or []) if line.strip())
+    evidence = tuple(
+        line for line in (_section(sections, "## Evidence", optional=True) or []) if line.strip()
+    )
     return VerificationReport(
         path=path,
         verdict=verdict,
         request_path=request_path,
         request_commit=request_commit,
         reviewer_member=match.group("reviewer"),
-        reviewer_model=str(_field(lines, "Reviewer model")),
+        reviewer_model=str(_field(header, "Reviewer model")),
         findings=findings,
         evidence=evidence,
         supersedes=supersedes,
         abuse_class_assessment_binding=_field(
-            lines, "Abuse Class Assessment", optional=True
+            header, "Abuse Class Assessment", optional=True
         ),
     )
 
@@ -590,12 +698,18 @@ def request_for_report(
     root: Path, report: VerificationReport, *, current_admission: bool = True
 ) -> VerifyRequest:
     return parse_verify_request(
-        root, report.request_path, report.request_commit, current_admission=current_admission
+        root,
+        report.request_path,
+        report.request_commit,
+        current_admission=current_admission,
     )
 
 
 def _basic_report_violations(
-    report: VerificationReport, request: VerifyRequest, *, current_admission: bool = True
+    report: VerificationReport,
+    request: VerifyRequest,
+    *,
+    current_admission: bool = True,
 ) -> list[str]:
     violations: list[str] = []
     request_match = REQUEST_RE.fullmatch(request.path)
@@ -661,6 +775,9 @@ def _load_report_at_introduction(
     if changed != [f"A\t{path}"]:
         raise CompactPairError("Supersedes must name the report introduction commit")
     report = _parse_report_bytes(root, path, _git(root, "cat-file", "blob", f"{commit}:{path}"))
+    # The superseded verdict is history: judge its structure, not whether its
+    # models are admitted today, or retiring a model would freeze a FAIL that
+    # a currently admitted remediation report should retire.
     request = request_for_report(root, report, current_admission=False)
     basic = _basic_report_violations(report, request, current_admission=False)
     if basic:
@@ -703,9 +820,23 @@ def _supersedes_violations(
 
 
 def validate_report(
-    root: Path, report: VerificationReport, *, history_head: str = "HEAD",
+    root: Path,
+    report: VerificationReport,
+    *,
+    history_head: str = "HEAD",
     current_admission: bool = True,
 ) -> list[str]:
+    """Report and request rules; ``current_admission=False`` judges structure only.
+
+    Use the default to decide whether a verdict may admit now: the reviewer
+    ID must be eligible and an admitting verdict must carry its Frontier
+    selection evidence. Use False to decide whether a published verdict
+    exists at all (a FAIL keeps blocking, and stays supersedable, after its
+    models are retired): every structural binding, a reviewer ID with review
+    history in policy, and an independent registered model pair are still
+    required.
+    """
+
     root = root.resolve()
     try:
         request = request_for_report(root, report, current_admission=current_admission)
@@ -714,8 +845,9 @@ def validate_report(
             raise CompactPairError("request commit is not in candidate history")
     except CompactPairError as exc:
         return [f"request binding invalid: {exc}"]
-    basic = _basic_report_violations(report, request, current_admission=current_admission)
-    return basic + _supersedes_violations(root, report, request, resolved_history)
+    return _basic_report_violations(
+        report, request, current_admission=current_admission
+    ) + _supersedes_violations(root, report, request, resolved_history)
 
 
 def validate_published_report(
@@ -752,26 +884,76 @@ def validate_published_report(
     return violations
 
 
+def new_artifact_violations(root: Path, relative: str, raw: bytes) -> list[str]:
+    """Every rule a formal-review artifact must meet before it is written.
+
+    This is the one pre-publish judgement shared by the fixed writer
+    (``bin/pipeline mail send``) and ``bin/pipeline review validate``. On top
+    of what the gate checks once the artifact is committed, it requires what
+    only a new write can still get right: HEAD must be the commit the
+    artifact's own commit has to follow (the Reviewed head for a request, the
+    request commit for a report), and every `path@commit` finding ref must
+    name an existing object at a full commit ID. None of this is applied to
+    committed artifacts. Raises CompactPairError when the bytes do not parse.
+    """
+
+    root = root.resolve()
+    try:
+        match = protocol_mailbox.validate_event_envelope_bytes(
+            raw, relative, kinds=protocol_mailbox.load_known_kinds(root)
+        )
+    except protocol_mailbox.EnvelopeError as exc:
+        raise CompactPairError(str(exc)) from exc
+    problem = protocol_mailbox.new_write_envelope_problem(
+        match.group("kind"), match.group("sender"), match.group("recipient")
+    )
+    if problem:
+        raise CompactPairError(problem)
+    head = _resolve_rev(root, "HEAD", "HEAD")
+    if match.group("kind") == "verify-request":
+        request = _parse_request_bytes(root, relative, raw, "")
+        violations = validate_request_candidate(root, request)
+        if head != request.reviewed_head:
+            violations.append(
+                "HEAD must be the Reviewed head so the request commit follows it directly"
+            )
+    else:
+        report = _parse_report_bytes(root, relative, raw)
+        violations = validate_report(root, report)
+        if head != report.request_commit:
+            violations.append(
+                "HEAD must be the request commit so the report commit follows it directly"
+            )
+    _text, _header, sections = _artifact_blocks(raw, relative, match.group("kind"))
+    try:
+        _require_path_references_resolve(root, _finding_ref_entries(sections) or ())
+    except CompactPairError as exc:
+        violations.append(str(exc))
+    return violations
+
+
 def _validate_candidate(
     root: Path, candidate: str, final_relative: str
 ) -> list[str]:
-    if final_relative.endswith("-verify-request.md"):
-        request = parse_verify_request_candidate(root, candidate, final_relative)
-        return validate_request_candidate(root, request)
-    report = parse_verification_report_candidate(root, candidate, final_relative)
-    return validate_report(root, report)
+    root = root.resolve()
+    raw = _read_regular(root, _repo_path(root, candidate))
+    return new_artifact_violations(root, _repo_path(root, final_relative), raw)
 
 
-def _main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None, *, prog: str | None = None) -> int:
+    """Run one subcommand; *prog* is the name bin/pipeline gave it, for usage text."""
+
     parser = argparse.ArgumentParser(prog="compact_pair_loop.py")
     commands = parser.add_subparsers(dest="command", required=True)
-    candidate = commands.add_parser("validate-candidate")
+    named = {"prog": prog} if prog else {}
+    candidate = commands.add_parser("validate-candidate", **named)
     candidate.add_argument("--repo-root", required=True, type=Path)
     candidate.add_argument("--candidate", required=True)
     candidate.add_argument("--final-relative", required=True)
     compose = commands.add_parser(
         "compose-request",
         description="Compose a verify-request; required Outcome text is read from stdin.",
+        **named,
     )
     compose.add_argument("--repo-root", required=True, type=Path)
     compose.add_argument("--author", required=True)
@@ -793,7 +975,7 @@ def _main(argv: list[str] | None = None) -> int:
                 risk_class=arguments.risk_class,
                 base_rev=arguments.base,
                 head_rev=arguments.head,
-                outcome=sys.stdin.read(),
+                outcome=sys.stdin.read().lstrip("\ufeff"),  # see cli._prefer_utf8
                 abuse_assessments=arguments.abuse_class,
                 finding_refs=arguments.finding_ref,
             )
@@ -804,7 +986,7 @@ def _main(argv: list[str] | None = None) -> int:
         )
         if violations:
             raise CompactPairError("; ".join(violations))
-    except (CompactPairError, OSError) as exc:
+    except (CompactPairError, OSError, UnicodeError) as exc:
         print(f"formal review validation failed: {exc}", file=sys.stderr)
         return 1
     print("formal review validation passed")
@@ -813,12 +995,12 @@ def _main(argv: list[str] | None = None) -> int:
 
 def review_validate_main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    return _main(["validate-candidate", *arguments])
+    return _main(["validate-candidate", *arguments], prog="bin/pipeline review validate")
 
 
 def review_request_main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    return _main(["compose-request", *arguments])
+    return _main(["compose-request", *arguments], prog="bin/pipeline review request")
 
 
 if __name__ == "__main__":

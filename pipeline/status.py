@@ -15,21 +15,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-
-import git_runner  # noqa: E402
-from status_desktop import (  # noqa: E402
+import git_runner
+import safe_io
+from status_desktop import (
     collect_desktop_readiness,
     render_orientation_snapshot as _render_desktop_orientation_snapshot,
 )
-from status_team_store import collect_team_transport  # noqa: E402
+from status_team_store import collect_team_transport
+
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # The dashboard remembers one validated review state per exact repository
 # fingerprint. `check` and the admission gate never read it; they re-prove
 # every artifact from Git on every run.
 REVIEW_STATE_CACHE_NAME = "pipeline-status-cache.json"
 _CACHE_LIMIT_BYTES = 1_048_576
+# The checkout whose code and policy produce the review state: every module
+# beside this one (the validation imports several of them) and the policy
+# files they load from that checkout.
+_VALIDATOR_ROOT = Path(__file__).resolve().parent.parent
+_VALIDATOR_POLICY_FILES = ("config/model-families.toml", "coordination/mailbox/kinds.txt")
+_VALIDATOR_INPUT_LIMIT_BYTES = 16 * 1_048_576
 
 
 def _run_git(repo_root: Path, args: list[str], timeout: int = 5) -> str:
@@ -74,47 +81,70 @@ def _cache_enabled() -> bool:
 
 
 def _entry_digest(entry: os.DirEntry, info: os.stat_result) -> str:
-    """SHA-256 of a regular mailbox entry's bytes; symlinks and others get a marker."""
+    """SHA-256 of a regular mailbox entry's exact bytes; links and others get a marker."""
     if not stat.S_ISREG(info.st_mode):
         return "not-a-regular-file"
-    descriptor = os.open(
-        entry.path,
-        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-    )
+    descriptor = safe_io.open_nofollow(entry.path)
     try:
-        handle = os.fdopen(descriptor, "rb")
+        # The entry may have been swapped since it was listed; a FIFO opened
+        # without blocking would make file_digest spin on 3.11-3.13.
+        regular = stat.S_ISREG(os.fstat(descriptor).st_mode)
+        handle = os.fdopen(descriptor, "rb") if regular else None
     except OSError:
         os.close(descriptor)
         raise
+    if handle is None:
+        os.close(descriptor)
+        return "not-a-regular-file"
     with handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _validator_digests(root: Path) -> list[str]:
+    """``<path>:<sha256>`` for every validator input under ``root``, in order.
+
+    Every pipeline module is hashed, not a hand-kept list of the ones the
+    validation imports today, so a new import cannot be missed. A missing
+    policy file is recorded as absent; a linked or oversized input raises.
+    """
+    relatives = [
+        f"pipeline/{name}"
+        for name in sorted(path.name for path in (root / "pipeline").glob("*.py"))
+    ]
+    digests = []
+    for relative in (*relatives, *_VALIDATOR_POLICY_FILES):
+        try:
+            raw = safe_io.read_regular_bytes(
+                root, relative, max_bytes=_VALIDATOR_INPUT_LIMIT_BYTES
+            )
+        except FileNotFoundError:
+            digests.append(f"{relative}:absent")
+            continue
+        digests.append(f"{relative}:{hashlib.sha256(raw).hexdigest()}")
+    return digests
 
 
 def _review_state_key(repo_root: Path) -> tuple[Path, str] | None:
     """Fingerprint everything the review state depends on, or None if unknown.
 
-    HEAD, the committed mailbox tree, every worktree mailbox entry (inode,
-    size, mtime, mode, and a digest of its bytes), and the validator modules'
-    bytes all enter the key, so a new commit, a tampered artifact, or a code
-    change is a miss, never a stale hit. The digest matters: a same-length
-    rewrite with its timestamp restored leaves every stat field unchanged.
+    HEAD (which fixes the committed mailbox tree and the history the
+    validation walks), the integration tip (which decides which artifacts are
+    history and which are judged by the current rules), every worktree mailbox
+    entry (inode, size, mtime, mode, and a digest of its bytes), and the bytes
+    of every validator module and policy file (the reviewer policy among them)
+    all enter the key, so a new commit, a moved integration reference, a
+    tampered artifact, or a code or policy edit is a miss, never a stale hit.
+    The digest matters: a same-length rewrite with its timestamp restored
+    leaves every stat field unchanged.
     """
     import check_coordination  # type: ignore
-    import compact_pair_loop  # type: ignore
-    import codex_protocol_model as model  # type: ignore
 
     try:
         head = _run_git(repo_root, ["rev-parse", "--verify", "HEAD^{commit}"])
         common = _run_git(
             repo_root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]
         )
-        tree = _run_git(
-            repo_root, ["ls-tree", "-r", "HEAD", "--", "coordination/mailbox/sent"]
-        )
-        parts = [
-            head, tree, check_coordination.integration_tip(repo_root) or "",
-            hashlib.sha256(model.MODEL_FAMILIES_CONFIG.read_bytes()).hexdigest(),
-        ]
+        parts = [head, check_coordination.integration_tip(repo_root) or ""]
         sent = repo_root / "coordination/mailbox/sent"
         try:
             with os.scandir(sent) as entries:
@@ -126,11 +156,15 @@ def _review_state_key(repo_root: Path) -> tuple[Path, str] | None:
                     )
         except FileNotFoundError:
             parts.append("worktree-mailbox-absent")
-        for module in (check_coordination, compact_pair_loop, model):
-            parts.append(hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest())
+        # Every pipeline module (codex_protocol_model among them) and the
+        # reviewer policy config/model-families.toml are hashed here.
+        parts.extend(_validator_digests(_VALIDATOR_ROOT))
+        # Inside the guard: a POSIX file name that is not valid UTF-8 arrives
+        # with surrogate escapes and cannot be encoded, which means "unknown",
+        # so the caller computes the state uncached.
+        key = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
     except Exception:
         return None
-    key = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
     return Path(common) / REVIEW_STATE_CACHE_NAME, key
 
 
@@ -155,18 +189,19 @@ def _state_from_json(data: dict):
 
 def _read_cached_state(path: Path, key: str):
     """Return the cached state for ``key`` or None; never raise."""
+    owner = getattr(os, "geteuid", None)
+    if owner is None:
+        # Without a POSIX owner and mode there is nothing to trust the file by.
+        return None
     try:
-        descriptor = os.open(
-            path,
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-        )
-    except OSError:
+        descriptor = safe_io.open_nofollow(path)
+    except (OSError, ValueError):
         return None
     try:
         info = os.fstat(descriptor)
         if (
             not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
+            or info.st_uid != owner()
             or stat.S_IMODE(info.st_mode) & 0o077
             or info.st_size > _CACHE_LIMIT_BYTES
         ):
@@ -197,10 +232,8 @@ def _write_cached_state(path: Path, key: str, state) -> None:
     except OSError:
         return
     try:
-        os.fchmod(descriptor, 0o600)
-        view = memoryview(payload)
-        while view:
-            view = view[os.write(descriptor, view):]
+        safe_io.restrict_to_owner(descriptor)
+        safe_io.write_all(descriptor, payload)
         os.close(descriptor)
         descriptor = -1
         os.replace(temporary, path)
@@ -214,7 +247,12 @@ def _write_cached_state(path: Path, key: str, state) -> None:
 
 
 def _review_state(repo_root: Path):
-    """Current formal-review state, from the fingerprint cache when it matches."""
+    """Current formal-review state, from the fingerprint cache when it matches.
+
+    A state is stored only under a fingerprint taken both before and after
+    the inspection: if HEAD, the mailbox, or the validator moved while it ran,
+    the state may belong to neither fingerprint, so it is not stored.
+    """
     import check_coordination  # type: ignore
 
     located = _review_state_key(repo_root) if _cache_enabled() else None
@@ -223,7 +261,7 @@ def _review_state(repo_root: Path):
         if cached is not None:
             return cached
     state = check_coordination.inspect_verify_review_state(repo_root)
-    if located is not None:
+    if located is not None and _review_state_key(repo_root) == located:
         _write_cached_state(*located, state)
     return state
 
@@ -357,6 +395,7 @@ def render_orientation_snapshot(snapshot: dict, *, verbose: bool = False) -> str
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
+        prog="bin/pipeline status",
         description="Print compact desktop-team readiness and formal-review state.",
     )
     parser.add_argument(

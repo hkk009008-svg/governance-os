@@ -17,6 +17,10 @@ Supersedes: coordination/mailbox/sent/<report>.md@<full-commit>  # optional
 Frontier: <UTC YYYY-MM-DD> | <same model ID> | <catalog URL> | <effort> | <why this model for the task>
 $ <executed command>
 → <observed result>
+
+## Finding Refs  # optional; bullets only
+
+- <path>@<full 40-hex commit that contains it>
 ```
 
 For GO and NITS, the reviewer writes the Frontier line once in Evidence
@@ -25,3 +29,13 @@ after checking the catalog and session. Use the exact [OpenAI](https://developer
 [Gemini](https://aistudio.google.com/docs/models) link
 for the corresponding family. Use the UTC day of publication. A FAIL can
 be reported without this line.
+
+Header fields are read only above the first `##` heading. `bin/pipeline review
+accept` writes this body and its envelope for you, then commits it and checks
+the committed bytes. A hand-written body (for example one with Finding Refs)
+goes to `bin/pipeline mail send <reviewer> <author> verification-report
+<subject>` on stdin at the request commit: it adds the envelope and
+runs the same checks, but only stages the file, so commit that path alone and
+check that `git show HEAD:<path>` matches the file byte for byte. `review
+validate --candidate` takes a complete artifact inside the repository,
+envelope included, never a bare body.

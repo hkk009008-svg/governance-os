@@ -19,11 +19,15 @@ verdict and the desktop task directly assigns the independent reviewer.
    available frontier model. Confirm the actual session ID and effort. Leave
    the review open if you cannot verify the choice. Use the exact catalog ID.
    Record effort in its own Frontier field. Never append it to the ID.
-3. Use `bin/pipeline review accept` once. Record the actual reviewer model,
-   verdict, findings and executed evidence. For GO or NITS include the
-   [one selection line](verification-report-format.md) in the same Evidence
-   section. Use the report's UTC date. High-risk reports also bind the
-   request's abuse assessment. A FAIL remains visible until superseded.
+3. Check out the request commit and use `bin/pipeline review accept` once:
+   it publishes exactly one GO, NITS or FAIL bound to the request path and
+   commit, and commits the report directly after the request. Record the
+   actual reviewer model, verdict, findings and executed evidence. For GO or
+   NITS include the [one selection line](verification-report-format.md) in
+   the same Evidence section. Use the report's UTC date. High-risk reports
+   also bind the request's abuse assessment with
+   `Abuse Class Assessment: bound-to-request`. A FAIL remains visible until
+   superseded.
 
 A new version in an eligible family needs no configuration edit. The
 validator checks the declaration and the review chain. The reviewer checks

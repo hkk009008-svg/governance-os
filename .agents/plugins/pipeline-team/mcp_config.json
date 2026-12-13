@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "pipeline-team": {
-      "command": "./bin/pipeline",
-      "args": ["team", "serve", "--member", "agy"],
-      "cwd": "."
+      "command": "git",
+      "args": ["--exec-path=./pipeline", "pipeline-team", "--member", "agy"],
+      "cwd": "../../.."
     }
   }
 }

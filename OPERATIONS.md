@@ -1,64 +1,62 @@
 # Operations
 
+Windows specifics are in [docs/windows.md](docs/windows.md).
+
 ## Orient
 
-Run `bin/pipeline orient --member <label>` for Git, bindings, team activity,
-handoff and reviews. Use `status --json` for automation or `--verbose` for
-older failures. Set your focus in `team_status`, call `team_wait` from
-`resume_cursor`, and leave a handoff before stopping.
+Follow `AGENTS.md` Start. `status` is `orient` without a member view;
+`--verbose` adds historical unresolved FAILs and `--json` is for machines.
 
 ## Verify
 
-- `bin/pipeline check --fast` checks bindings, review policy and mailbox health.
-- `bin/pipeline check` adds the full suite and requires an executed test.
-  It ignores inherited `PYTEST_ADDOPTS` and `PYTEST_PLUGINS`.
-- `bin/pipeline preflight` checks bindings and handshakes. Native discovery
-  runs on macOS or with `--desktop`.
+`bin/pipeline check --fast` validates bindings, review policy and mailbox
+health; `check` also runs the full suite (`python -P -m pytest` without
+inherited `PYTHONPATH`, `PYTEST_ADDOPTS` or `PYTEST_PLUGINS`) and requires an
+executed test. `preflight` exits nonzero until every checked binding and
+handshake passes; app bundle identity is checkable only on macOS.
 
 ## Formal review
 
-For `material-behavior` or `high-risk-control`, commit the candidate, then:
+For `material-behavior` or `high-risk-control`, the author commits the
+candidate and runs `bin/pipeline review publish` at its head (each subcommand
+has `--help`): it composes, validates, publishes and commits the
+`verify-request` (Outcome from `--outcome-file` or stdin) directly after that
+head. The independent reviewer follows the [formal-review
+skill](.agents/skills/formal-review/SKILL.md) and runs `review accept`, which
+commits the bound `verification-report` directly after the request. Both
+refuse at any other HEAD and name the commit to remove if a Git filter or hook
+changed the committed bytes. Keep request and verdict commits; a correction
+binds a fresh request to the changed range and supersedes the earlier FAIL.
+The underlying steps are `review request`, `review validate` (at the HEAD the
+artifact will follow) and `mail send`.
 
-```bash
-bin/pipeline review publish --help
-bin/pipeline review accept --help
-bin/pipeline review land-check --help
-bin/pipeline check admission --base <full-sha> --head <full-sha>
-```
+Before landing, `review land-check` (base `origin/main`, else `main`)
+confirms the chain admits and lands byte-clean. Fast-forward or merge it;
+squashing discards the reviewed commit identities.
 
-For a formal review the author runs `review publish` at the candidate
-head. The independent reviewer checks out that request, inspects the diff,
-reproduces the tests and runs `review accept`. Record the [frontier
-selection](.agents/skills/formal-review/SKILL.md) in the existing Evidence
-section. New versions in eligible families need no registry update.
-Preserve the request and verdict commits. For a correction, bind a fresh
-request to the changed range and explicitly supersede the earlier failure.
-
-Run `review land-check` before landing. Fast-forward or merge the reviewed
-chain. Squashing discards its reviewed commit identities.
-
-`status` and `check` describe mailbox health. `check admission` evaluates an
-explicit range with the code in the current checkout; the PR workflow runs the
-gate from the trusted base without executing candidate code, so land
-prerequisite gate changes before changes that rely on them. A historical FAIL
-whose request is gone is an advisory, not a veto.
+`check admission --base <full-sha> --head <full-sha>` runs the checkout's
+gate on that range; the PR workflow runs the default branch's gate without
+executing candidate code, so land gate changes first. A GO or NITS counts
+only with an admitted author model and a reviewer ID eligible today. An
+unsuperseded FAIL introduced in the range blocks, also in a report-only range
+and after its reviewer ID is retired, until a valid report supersedes it. A
+new report that breaks the current rules blocks as invalid until the branch
+is rewritten without it. Reports already in the integration history are
+checked as history, never as invalid; a historical FAIL whose request is gone
+is advisory.
 
 ## Troubleshoot
 
-On Windows use Git from `Program Files/Git` on PATH and Python 3.13+ on
-PATH or in the primary checkout’s `.venv/Scripts`. From the trusted checkout
-test the adapters, then use your own label if MCP is reconnecting.
-
-```powershell
-python pipeline/cli.py preflight --member codex --member claude
-python -X utf8 pipeline/cli.py team call --member codex team_status
-```
-
-Use `--repo-root` from another project. Pass JSON via `--stdin`.
-Compare store paths and check `reply_to` via `team_wait` to verify delivery.
-
-- Missing tool? Reopen the project. For AGY refresh the plugin and check
-  `mcp(pipeline-team/*)`.
-- Store refused? Check privacy of the database and sidecars at the reported
-  [store location](ARCHITECTURE.md).
-- Artifact refused? Run `review validate` and correct the reported field.
+- Missing team tool: reopen the repository in the app and run `preflight`;
+  meanwhile use `bin/pipeline team call` from the shell.
+- AGY not connected or stale: reload the `pipeline-team` plugin and approve
+  exactly `mcp(pipeline-team/*)`.
+- Queued but unacknowledged: continue independent work; do not infer assent.
+- Different inboxes: compare the `store` path in `team_status`.
+- Store refusal: inspect the reported directory, placed as
+  [ARCHITECTURE.md](ARCHITECTURE.md) says; it needs a private database and
+  sidecars.
+- Artifact refusal: run `review validate` and fix the reported error
+  (Windows: [line endings](docs/windows.md#line-endings)).
+- Colliding path: the range adds a second spelling of an existing name;
+  rewrite the range.

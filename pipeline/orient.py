@@ -14,11 +14,14 @@ import json
 import sys
 from pathlib import Path
 
+import protocol_mailbox
+import safe_io
+import status
+from status_desktop import display_line
+from status_team_store import TEAM_MEMBERS
+
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-
-import status  # noqa: E402
-from status_team_store import TEAM_MEMBERS  # noqa: E402
 
 RECENT_ARTIFACTS = 3
 MAX_HANDOFF_LINES = 8
@@ -31,11 +34,19 @@ def recent_artifacts(repo_root: Path, limit: int = RECENT_ARTIFACTS) -> list[dic
     sent = repo_root / "coordination/mailbox/sent"
     items = []
     for path in sorted(sent.glob("*.md"))[-limit:]:
+        # Bounded, regular and unlinked only: a committed symlink must not
+        # make orient read a device or a file outside the repository.
         try:
-            with path.open(encoding="utf-8", errors="replace") as handle:
-                subject = handle.readline().strip().removeprefix("# ")
-        except OSError:
+            raw = safe_io.read_regular_bytes(
+                repo_root,
+                f"coordination/mailbox/sent/{path.name}",
+                max_bytes=protocol_mailbox.MAX_EVENT_BYTES,
+            )
+        except (OSError, safe_io.SafeIOError):
             subject = "(unreadable)"
+        else:
+            first = raw.partition(b"\n")[0].decode("utf-8", "replace")
+            subject = first.strip().removeprefix("# ")
         items.append({"path": path.name, "subject": subject})
     return items
 
@@ -121,7 +132,7 @@ def render(digest: dict) -> str:
     lines.extend(f"  {item['path']} — {item['subject']}" for item in artifacts)
     lines.append(f"Next: {review.get('next_action')}")
     assert len(lines) <= MAX_LINES
-    return "\n".join(lines) + "\n"
+    return "".join(display_line(line) + "\n" for line in lines)
 
 
 def main(argv: list[str] | None = None) -> int:

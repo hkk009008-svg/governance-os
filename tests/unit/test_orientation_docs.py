@@ -20,8 +20,10 @@ ORIENTATION_DOCS = (
 # Total bytes a member reads to orient. Raise it only with a stated reason in
 # the same commit. The 2026-09-15 analysis measured 29,214 bytes over 19
 # files; the consolidated set measured about 14,800 bytes over 8 files once
-# the review publish/accept/land-check procedure was documented, so the
-# budget leaves roughly 700 bytes of headroom for corrections.
+# the review publish/accept/land-check procedure was documented. Documenting
+# Windows hosts and the structural admission rules (2026-12) brought it to
+# 15,496 bytes, with detail moved to docs/windows.md instead of raising
+# the budget.
 BUDGET_BYTES = 15_500
 RETIRED_SURFACES = (
     "seat", "marker metadata", "capacity packet", "RUNBOOK", "TRANSFER",

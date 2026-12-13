@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -83,7 +85,16 @@ def make_symlink(path: Path, target: Path, *, directory: bool = False) -> None:
 
 
 class McpProcess:
-    def __init__(self, repo: Path, member: str) -> None:
+    """One stdio adapter under test, read as raw newline-delimited frames.
+
+    Every read has a deadline, and a failed start, read, or close kills the
+    server, so a hung adapter fails its test instead of hanging the suite or
+    outliving it.
+    """
+
+    TIMEOUT = 30.0
+
+    def __init__(self, repo: Path, member: str, *, initialize: bool = True) -> None:
         environment = {
             key: value for key, value in os.environ.items() if key != "GIT_INDEX_FILE"
         }
@@ -100,36 +111,122 @@ class McpProcess:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
             env=environment,
         )
+        self._frames: queue.Queue[bytes | None] = queue.Queue()
+        self._stderr: list[bytes] = []
+        self._readers = [
+            threading.Thread(target=self._read_stdout, daemon=True),
+            threading.Thread(target=self._read_stderr, daemon=True),
+        ]
+        for reader in self._readers:
+            reader.start()
         self._next_id = 1
-        initialized = self.request(
-            "initialize",
-            {
-                "protocolVersion": team.MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "pytest", "version": "1"},
-            },
-        )
-        assert initialized["protocolVersion"] == team.MCP_PROTOCOL_VERSION
-        self.notify("notifications/initialized", {})
+        if not initialize:
+            return
+        try:
+            initialized = self.request(
+                "initialize",
+                {
+                    "protocolVersion": team.MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1"},
+                },
+            )
+            assert initialized["protocolVersion"] == team.MCP_PROTOCOL_VERSION
+            self.notify("notifications/initialized", {})
+        except BaseException:
+            self.kill()
+            raise
+
+    def __enter__(self) -> "McpProcess":
+        return self
+
+    def __exit__(self, *_exc_info) -> None:
+        self.close()
+
+    def _read_stdout(self) -> None:
+        assert self.process.stdout is not None
+        for frame in iter(self.process.stdout.readline, b""):
+            self._frames.put(frame)
+        self._frames.put(None)
+
+    def _read_stderr(self) -> None:
+        assert self.process.stderr is not None
+        for line in iter(self.process.stderr.readline, b""):
+            self._stderr.append(line)
+
+    def stderr_text(self) -> str:
+        return b"".join(self._stderr).decode("utf-8", errors="replace")
+
+    def kill(self) -> None:
+        """Stop the server now and release its pipes; safe to call twice."""
+        if self.process.poll() is None:
+            self.process.kill()
+        try:
+            self.process.wait(timeout=self.TIMEOUT)
+        finally:
+            self._release()
+
+    def _release(self) -> None:
+        # The readers stop at EOF once the server has exited; join them before
+        # closing the pipes they read.
+        for reader in self._readers:
+            reader.join(timeout=self.TIMEOUT)
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            if stream is not None and not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def write_raw(self, data: bytes) -> None:
+        assert self.process.stdin is not None
+        try:
+            self.process.stdin.write(data)
+            self.process.stdin.flush()
+        except BaseException:
+            self.kill()
+            raise
 
     def _write(self, payload: dict) -> None:
-        assert self.process.stdin is not None
-        self.process.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
-        self.process.stdin.flush()
+        self.write_raw(json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n")
 
-    def request(self, method: str, params: dict | None = None) -> dict:
+    def read_frame(self, timeout: float | None = None) -> bytes:
+        """Return one raw frame; it must end in LF, never CRLF."""
+        limit = self.TIMEOUT if timeout is None else timeout
+        try:
+            frame = self._frames.get(timeout=limit)
+        except queue.Empty:
+            self.kill()
+            raise AssertionError(
+                f"MCP server sent no frame within {limit:g}s; stderr: {self.stderr_text()}"
+            ) from None
+        if frame is None:
+            self.kill()
+            raise AssertionError(f"MCP server closed stdout; stderr: {self.stderr_text()}")
+        if not frame.endswith(b"\n") or frame.endswith(b"\r\n"):
+            self.kill()
+            raise AssertionError(f"MCP frame must end in LF only: {frame[-32:]!r}")
+        return frame
+
+    def read_message(self, timeout: float | None = None) -> dict:
+        return json.loads(self.read_frame(timeout).decode("utf-8"))
+
+    def exchange(self, payload: dict, timeout: float | None = None) -> dict:
+        """Send one request and return the whole response, error or result."""
+        self._write(payload)
+        return self.read_message(timeout)
+
+    def request(
+        self, method: str, params: dict | None = None, *, timeout: float | None = None
+    ) -> dict:
         request_id = self._next_id
         self._next_id += 1
         payload = {"jsonrpc": "2.0", "id": request_id, "method": method}
         if params is not None:
             payload["params"] = params
-        self._write(payload)
-        assert self.process.stdout is not None
-        response = json.loads(self.process.stdout.readline())
+        response = self.exchange(payload, timeout)
         assert response["id"] == request_id
         assert "error" not in response, response
         return response["result"]
@@ -147,13 +244,21 @@ class McpProcess:
         assert result["isError"] is False, result
         return result["structuredContent"]
 
-    def close(self) -> None:
-        if self.process.stdin is not None:
-            self.process.stdin.close()
-        self.process.wait(timeout=5)
-        error = self.process.stderr.read() if self.process.stderr is not None else ""
-        if self.process.stdout is not None:
-            self.process.stdout.close()
-        if self.process.stderr is not None:
-            self.process.stderr.close()
-        assert self.process.returncode == 0, error
+    def close(self, timeout: float = 5.0) -> None:
+        """End input, require a clean exit, and kill a server that does not exit."""
+        try:
+            if self.process.stdin is not None and not self.process.stdin.closed:
+                try:
+                    self.process.stdin.close()
+                except OSError:
+                    pass
+            try:
+                self.process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.kill()
+                raise AssertionError(
+                    f"MCP server did not exit within {timeout:g}s after stdin closed"
+                ) from None
+        finally:
+            self._release()
+        assert self.process.returncode == 0, self.stderr_text()

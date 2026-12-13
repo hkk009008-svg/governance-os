@@ -13,6 +13,8 @@ grants authority.
 from __future__ import annotations
 
 import argparse
+import functools
+import subprocess
 import sys
 from pathlib import Path
 
@@ -24,9 +26,29 @@ import mailbox_writer
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# What a landing must contain: the remote-tracking integration branch when it
+# exists, else the local one. Full ref names, so a same-named tag cannot win.
+_INTEGRATION_REFS = ("refs/remotes/origin/main", "refs/heads/main")
+
 
 class ReviewFlowError(RuntimeError):
     pass
+
+
+def _git_timeouts_as_errors(function):
+    """Report a Git call that outlived git_runner's timeout as a refusal."""
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except subprocess.TimeoutExpired as exc:
+            command = exc.cmd if isinstance(exc.cmd, str) else " ".join(map(str, exc.cmd))
+            raise ReviewFlowError(
+                f"Git did not answer within {exc.timeout} seconds: {command}"
+            ) from exc
+
+    return wrapper
 
 
 def _git(root: Path, *arguments: str, mode: str = "authority") -> str:
@@ -53,8 +75,21 @@ def _commit_only(root: Path, relative: str, message: str) -> str:
     # The caller's own Git identity signs the artifact commit, so this one
     # call keeps the ambient configuration; the artifact bytes were already
     # validated and staged by the fixed writer under its hermetic environment.
+    staged = _git(root, "rev-parse", "--verify", f":{relative}")
     _git(root, "commit", "-q", "--only", "-m", message, "--", relative, mode="dashboard")
-    return _head(root)
+    commit = _head(root)
+    # `--only` re-reads the worktree file through the caller's clean filters
+    # (core.autocrlf, ident, filter=...), which can commit other bytes than
+    # the writer validated. Refuse loudly instead of publishing those.
+    committed = _git(root, "rev-parse", "--verify", f"{commit}:{relative}")
+    if committed != staged:
+        raise ReviewFlowError(
+            f"commit {commit[:12]} records {relative} as blob {committed[:12]}, not the "
+            f"validated and staged blob {staged[:12]}: a Git conversion rewrote the "
+            "artifact. Remove that commit, disable the conversion for "
+            "coordination/mailbox/sent/, and publish again"
+        )
+    return commit
 
 
 def _request_added_by(root: Path, commit: str) -> str:
@@ -74,6 +109,7 @@ def _request_added_by(root: Path, commit: str) -> str:
     return added[0]
 
 
+@_git_timeouts_as_errors
 def publish_request(
     root: Path,
     *,
@@ -146,6 +182,19 @@ def compose_report(
     return "\n".join(lines)
 
 
+def _canonical_reference(root: Path, value: str, label: str) -> str:
+    """``path@commit`` with the path in the one spelling Linux CI accepts."""
+
+    path, separator, commit = value.rpartition("@")
+    if not separator or not path:
+        raise ReviewFlowError(f"{label} must be <report path>@<commit>")
+    try:
+        return f"{compact_pair_loop._repo_path(root, path)}@{commit}"
+    except compact_pair_loop.CompactPairError as exc:
+        raise ReviewFlowError(f"{label}: {exc}") from exc
+
+
+@_git_timeouts_as_errors
 def accept_request(
     root: Path,
     *,
@@ -173,9 +222,13 @@ def accept_request(
         raise ReviewFlowError(
             f"the request names {request.reviewer_member} as reviewer, not {reviewer}"
         )
+    if supersedes:
+        supersedes = _canonical_reference(root, supersedes, "--supersedes")
+    # The parsed request carries the canonical spelling; a Windows-style or
+    # absolute --request would otherwise be written into the report verbatim.
     body = compose_report(
         verdict=verdict,
-        request_path=request_path,
+        request_path=request.path,
         request_commit=current,
         reviewer_model=reviewer_model,
         findings=findings,
@@ -195,9 +248,27 @@ def accept_request(
     return relative, commit
 
 
+def _integration_tip(root: Path) -> str:
+    for ref in _INTEGRATION_REFS:
+        result = git_runner.run_git(
+            root, ("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"),
+            mode="authority", text=True,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    raise ReviewFlowError("cannot resolve a base: pass --base or provide origin/main or main")
+
+
+@_git_timeouts_as_errors
 def land_check(root: Path, *, base: str | None, head: str | None) -> tuple[bool, str]:
     """Admission plus the byte-clean landing precondition for one chain."""
     root = root.resolve()
+    if base is None:
+        # The tip, not a merge base: a merge base is always an ancestor of the
+        # head, which would report a moved integration branch as landable.
+        # tip..head admits the same commits as merge-base..head, as CI's
+        # pull_request base SHA does.
+        base = _integration_tip(root)
     try:
         base_sha, head_sha = ci_admission_gate.resolve_range(root, base, head)
         outcome = ci_admission_gate.evaluate(root, base_sha, head_sha)
@@ -228,8 +299,8 @@ def land_check(root: Path, *, base: str | None, head: str | None) -> tuple[bool,
 
 def _read_text(path: str | None) -> str:
     if path in (None, "-"):
-        return sys.stdin.read()
-    return Path(path).read_text(encoding="utf-8")
+        return sys.stdin.read().lstrip("\ufeff")  # byte order marks: see cli._prefer_utf8
+    return Path(path).read_text(encoding="utf-8").lstrip("\ufeff")  # PowerShell 5.1 files
 
 
 def publish_main(argv: list[str] | None = None) -> int:
@@ -330,7 +401,7 @@ def land_check_main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     try:
         ready, text = land_check(arguments.repo_root, base=arguments.base, head=arguments.head)
-    except ReviewFlowError as exc:
+    except (ReviewFlowError, OSError) as exc:
         print(f"review land-check failed: {exc}", file=sys.stderr)
         return 2
     print(text)

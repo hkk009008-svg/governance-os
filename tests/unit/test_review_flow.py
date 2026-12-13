@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -96,6 +97,29 @@ def test_accept_refuses_a_different_reviewer_and_a_same_family_model(tmp_path: P
     )
 
 
+def test_accept_writes_the_request_in_its_canonical_spelling(tmp_path: Path) -> None:
+    """An absolute or host-separator --request must not reach the report bytes."""
+    root, base, _head = _candidate(tmp_path)
+    request_path, request_commit = _publish(root, base)
+    report_path, report_commit = _accept(root, request_path=str(root / request_path))
+    text = (root / report_path).read_bytes().decode("utf-8")
+    assert f"Verification request: {request_path}@{request_commit}\n" in text
+    assert gate.evaluate(root, base, report_commit).admitted
+
+
+def test_supersedes_reference_is_canonicalized_or_refused(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    init_repo(root)
+    commit_id = "a" * 40
+    relative = "coordination/mailbox/sent/x-verification-report.md"
+    assert review_flow._canonical_reference(
+        root, f"{root / relative}@{commit_id}", "--supersedes"
+    ) == f"{relative}@{commit_id}"
+    for bad in (relative, f"@{commit_id}", f"../{relative}@{commit_id}"):
+        with pytest.raises(review_flow.ReviewFlowError, match="--supersedes"):
+            review_flow._canonical_reference(root, bad, "--supersedes")
+
+
 def test_land_check_reports_a_moved_base_as_not_ready(tmp_path: Path) -> None:
     root, base, _head = _candidate(tmp_path)
     _publish(root, base)
@@ -104,6 +128,110 @@ def test_land_check_reports_a_moved_base_as_not_ready(tmp_path: Path) -> None:
     moved = commit(root, {"other.txt": "moved on\n"}, "integration moved")
     ready, rendered = review_flow.land_check(root, base=moved, head=report_commit)
     assert not ready and "has moved past" in rendered and "NOT READY" in rendered
+
+
+def _chain_on_a_candidate_branch(tmp_path: Path) -> tuple[Path, str, str]:
+    """A reviewed chain on `candidate`, with `main` left at the base."""
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    git(root, "checkout", "-q", "-B", "candidate")
+    git(root, "branch", "-f", "main", base)
+    commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    _publish(root, base)
+    _report_path, report_commit = _accept(root)
+    return root, base, report_commit
+
+
+def _advance(root: Path, ref: str, parent: str) -> str:
+    """Move an integration ref past ``parent`` without touching the checkout."""
+    tree = git(root, "rev-parse", f"{parent}^{{tree}}")
+    moved = git(root, "commit-tree", tree, "-p", parent, "-m", "integration moved")
+    git(root, "update-ref", ref, moved)
+    return moved
+
+
+def test_land_check_without_base_uses_the_integration_tip(tmp_path: Path, capsys) -> None:
+    root, base, report_commit = _chain_on_a_candidate_branch(tmp_path)
+    ready, rendered = review_flow.land_check(root, base=None, head=None)
+    assert ready, rendered
+    assert f"{base[:12]} is an ancestor of {report_commit[:12]}" in rendered
+
+    moved = _advance(root, "refs/heads/main", base)
+    ready, rendered = review_flow.land_check(root, base=None, head=None)
+    assert not ready
+    assert f"{moved[:12]} has moved past the reviewed chain" in rendered
+    assert review_flow.land_check_main(["--repo-root", str(root)]) == 1
+    assert "NOT READY TO LAND" in capsys.readouterr().out
+
+
+def test_land_check_prefers_the_remote_tracking_integration_tip(tmp_path: Path) -> None:
+    root, base, _report_commit = _chain_on_a_candidate_branch(tmp_path)
+    moved = _advance(root, "refs/remotes/origin/main", base)
+    ready, rendered = review_flow.land_check(root, base=None, head=None)
+    assert not ready
+    assert f"{moved[:12]} has moved past" in rendered
+
+
+def test_land_check_without_any_integration_ref_is_an_error(tmp_path: Path) -> None:
+    root, _base, _report_commit = _chain_on_a_candidate_branch(tmp_path)
+    git(root, "branch", "-D", "main")
+    with pytest.raises(review_flow.ReviewFlowError, match="pass --base"):
+        review_flow.land_check(root, base=None, head=None)
+
+
+@pytest.mark.parametrize("step", ("publish", "accept"))
+def test_commit_must_hold_the_validated_artifact_bytes(tmp_path: Path, step: str) -> None:
+    # `git commit --only -- path` re-reads the worktree through clean filters;
+    # `ident` collapses "$Id: ... $" so the committed blob differs from the
+    # blob the writer validated and staged.
+    root, base, _head = _candidate(tmp_path)
+    attributes = root / ".git/info/attributes"
+    if step == "accept":
+        _publish(root, base)
+    attributes.parent.mkdir(parents=True, exist_ok=True)
+    attributes.write_text("*.md ident\n", encoding="utf-8")
+    with pytest.raises(review_flow.ReviewFlowError, match="validated"):
+        if step == "publish":
+            review_flow.publish_request(
+                root, author="codex", author_model="gpt-5.6-sol", reviewer="claude",
+                risk_class="high-risk-control", base=base, head="HEAD",
+                outcome="Review the exact range. $Id: keep these bytes $",
+                subject="control change", abuse_classes=("Gate bypass",),
+            )
+        else:
+            _accept(root, findings="Acceptable. $Id: keep these bytes $")
+
+
+def test_git_timeouts_are_review_flow_errors(tmp_path: Path, monkeypatch, capsys) -> None:
+    root, base, report_commit = _chain_on_a_candidate_branch(tmp_path)
+
+    def stalled(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(["git", "rev-list"], 120)
+
+    monkeypatch.setattr(review_flow.git_runner, "run_git", stalled)
+    with pytest.raises(review_flow.ReviewFlowError, match="did not answer"):
+        review_flow.land_check(root, base=base, head=report_commit)
+    assert review_flow.land_check_main(["--repo-root", str(root), "--base", base]) == 2
+    assert "did not answer" in capsys.readouterr().err
+    monkeypatch.setattr("sys.stdin", io.StringIO("Review the exact range."))
+    assert review_flow.publish_main([
+        "--repo-root", str(root), "--author", "codex", "--author-model", "gpt-5.6-sol",
+        "--reviewer", "claude", "--risk-class", "high-risk-control", "--base", base,
+        "--subject", "stalled",
+    ]) == 1
+    assert "did not answer" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("entry,prog", (
+    (review_flow.publish_main, "bin/pipeline review publish"),
+    (review_flow.accept_main, "bin/pipeline review accept"),
+    (review_flow.land_check_main, "bin/pipeline review land-check"),
+))
+def test_help_names_the_dispatched_command(entry, prog, capsys) -> None:
+    with pytest.raises(SystemExit) as exited:
+        entry(["--help"])
+    assert exited.value.code == 0
+    assert capsys.readouterr().out.startswith(f"usage: {prog} ")
 
 
 def test_cli_entry_points_round_trip(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -131,6 +259,29 @@ def test_cli_entry_points_round_trip(tmp_path: Path, monkeypatch, capsys) -> Non
         "--head", base, "--subject", "wrong head",
     ]) == 1
     assert "not the reviewed head" in capsys.readouterr().err
+
+
+def test_piped_text_drops_every_leading_byte_order_mark(monkeypatch) -> None:
+    monkeypatch.setattr(review_flow.sys, "stdin", io.StringIO("\ufeff\ufeffbody\ufeff"))
+    assert review_flow._read_text("-") == "body\ufeff"
+
+
+def test_land_check_reports_a_git_that_cannot_start_as_an_environment_error(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    def no_git(*_args, **_kwargs):
+        raise FileNotFoundError("Pipeline requires a real system Git for Windows installation")
+
+    monkeypatch.setattr(review_flow, "land_check", no_git)
+    assert review_flow.land_check_main(["--repo-root", str(tmp_path), "--base", "main"]) == 2
+    assert "review land-check failed: Pipeline requires" in capsys.readouterr().err
+
+
+def test_text_files_drop_a_leading_byte_order_mark(tmp_path: Path) -> None:
+    """Set-Content -Encoding UTF8 in Windows PowerShell 5.1 writes one."""
+    findings = tmp_path / "findings.md"
+    findings.write_bytes(b"\xef\xbb\xbfNo blocking findings.\n")
+    assert review_flow._read_text(str(findings)) == "No blocking findings.\n"
 
 
 def test_nonfrontier_reviewer_refused_before_publication(tmp_path: Path) -> None:

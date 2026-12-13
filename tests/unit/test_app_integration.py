@@ -31,10 +31,11 @@ def test_all_three_apps_have_project_scoped_mcp_adapters() -> None:
     assert set(configs) == {"codex", "claude", "agy"}
 
     for member, config in configs.items():
-        prefix = ["team", "serve"] if member == "agy" else ["--exec-path=./pipeline", "pipeline-team"]
-        assert config["args"] == [*prefix, "--member", member]
-        assert config["command"] == ("./bin/pipeline" if member == "agy" else "git")
+        assert config["args"] == ["--exec-path=./pipeline", "pipeline-team", "--member", member]
+        assert config["command"] == "git"
         assert set(config) <= {"type", "command", "args", "cwd", "env"}
+    assert configs["agy"]["cwd"] == "../../.."
+    assert (ROOT / ".agents/plugins/pipeline-team" / configs["agy"]["cwd"]).resolve() == ROOT.resolve()
 
 
 def test_no_app_adapter_contains_absolute_machine_specific_paths() -> None:

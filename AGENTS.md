@@ -7,8 +7,9 @@ provider from a terminal or runs one app as another app's child; native
 subagents are helpers of their parent app with no separate identity.
 
 Executable code and current Git state outrank prose. The policy seams are
-`pipeline/codex_protocol_model.py`, `pipeline/compact_pair_loop.py`,
-`pipeline/ci_admission_gate.py`, and `pipeline/team*.py`.
+`pipeline/codex_protocol_model.py`, `pipeline/protocol_mailbox.py`,
+`pipeline/compact_pair_loop.py`, `pipeline/ci_admission_gate.py`, and
+`pipeline/team*.py`.
 
 ## Start
 
@@ -51,9 +52,10 @@ frontier model](.agents/skills/formal-review/SKILL.md) for one GO, NITS or
 FAIL on the exact range. High-risk controls require a different family and
 abuse-class analysis. Codex, Claude and AGY have equal authority. No one
 may review their own contribution.
-Use `review publish` and `review accept` for append-only `verify-request` and
-`verification-report` files in `coordination/mailbox/sent/`. Only a valid
-`Supersedes` report retires a verdict.
+Use `review publish` and `review accept` (or `mail send`) for append-only
+`verify-request` and `verification-report` files in
+`coordination/mailbox/sent/`. Only a valid `Supersedes` report retires a
+verdict.
 
 ## Effects
 

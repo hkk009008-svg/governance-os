@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import subprocess
+
+import pytest
+
 import check_coordination as coordination
+import codex_protocol_model
 from formal_review_support import (
+    CLAUDE_REVIEWER,
     add_report,
     add_request,
     commit,
@@ -42,6 +48,35 @@ def test_empty_current_mailbox_is_clean(tmp_path) -> None:
     assert state.pending == ()
     assert state.failed == ()
     assert coordination.run(root / "coordination") == []
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=UnicodeDecodeError,
+    reason="known defect older than PR #77, deferred: with a repository-local "
+    "core.quotePath=false, git ls-tree prints a committed mailbox name that is not "
+    "UTF-8 as raw bytes, and inspect_verify_review_state decodes them strictly, so "
+    "status and orient raise instead of reporting the entry",
+)
+def test_a_committed_non_utf8_mailbox_name_does_not_crash_the_inspection(tmp_path) -> None:
+    root = tmp_path / "repo"
+    init_repo(root)
+    blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"], cwd=root, input=b"x\n",
+        capture_output=True, check=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "update-index", "--index-info"], cwd=root,
+        input=b"100644 " + blob + b"\tcoordination/mailbox/sent/caf\xe9.md\n",
+        capture_output=True, check=True,
+    )
+    git(root, "commit", "-q", "-m", "a name in a legacy encoding")
+    try:  # control: Git's default quoting turns the byte into an ASCII escape
+        coordination.inspect_verify_review_state(root)
+    except UnicodeDecodeError as exc:
+        pytest.fail(f"the default-quoting control already raised: {exc}")
+    git(root, "config", "core.quotePath", "false")
+    coordination.inspect_verify_review_state(root)
 
 
 def test_unknown_current_mailbox_entry_is_fatal(tmp_path) -> None:
@@ -173,6 +208,21 @@ def test_modified_published_request_is_fatal(tmp_path) -> None:
     assert coordination.run(root / "coordination")[0].severity == "FATAL"
 
 
+def test_crlf_copy_of_a_published_request_is_fatal_and_names_the_refresh(tmp_path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    request_path, _ = add_request(root, base, head)
+    published = (root / request_path).read_bytes()
+    (root / request_path).write_bytes(published.replace(b"\n", b"\r\n"))
+    state = coordination.inspect_verify_review_state(root)
+    assert not state.pending[0].valid
+    problem = str(state.pending[0].problem)
+    assert "differs from committed HEAD only by CRLF" in problem
+    assert "git checkout HEAD -- coordination/mailbox/sent" in problem
+    assert coordination.run(root / "coordination")[0].severity == "FATAL"
+
+
 def test_uncommitted_request_is_visible_and_invalid(tmp_path) -> None:
     root = tmp_path / "repo"
     base = init_repo(root)
@@ -187,6 +237,91 @@ def test_uncommitted_request_is_visible_and_invalid(tmp_path) -> None:
     (root / path).write_text(text, encoding="utf-8")
     state = coordination.inspect_verify_review_state(root)
     assert state.pending[0].problem == "request is not committed"
+
+
+def _retire(monkeypatch, *models: str) -> None:
+    """Simulate a rotation: the IDs stop authoring and join the reviewer exclusion list."""
+    monkeypatch.setattr(
+        codex_protocol_model,
+        "CURRENT_AUTHOR_MODEL_IDS",
+        codex_protocol_model.CURRENT_AUTHOR_MODEL_IDS - set(models),
+    )
+    monkeypatch.setattr(
+        codex_protocol_model,
+        "RETIRED_REVIEWER_IDS",
+        codex_protocol_model.RETIRED_REVIEWER_IDS | set(models),
+    )
+
+
+def test_retiring_models_does_not_corrupt_published_state(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    request_path, request_commit = add_request(root, base, head)
+    _report_path, report_commit = add_report(root, request_path, request_commit)
+    # Only the published history on the integration line is judged by
+    # structure alone; an approval still incoming must be eligible today.
+    git(root, "update-ref", "refs/remotes/origin/main", report_commit)
+    _retire(monkeypatch, "gpt-5.6-sol", CLAUDE_REVIEWER)
+    state = coordination.inspect_verify_review_state(root)
+    assert (state.pending, state.failed, state.problem) == ((), (), None)
+    assert state.unverified_approvals == ()
+    assert coordination.run(root / "coordination") == []
+
+
+def test_a_fail_by_a_retired_reviewer_model_stays_visible(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    request_path, request_commit = add_request(root, base, head)
+    fail_path, _ = add_report(
+        root, request_path, request_commit, verdict="FAIL", reviewer_model=CLAUDE_REVIEWER
+    )
+    _retire(monkeypatch, CLAUDE_REVIEWER)
+    state = coordination.inspect_verify_review_state(root)
+    assert state.problem is None
+    assert [item.report_path for item in state.failed] == [fail_path]
+    assert [issue.kind for issue in coordination.run(root / "coordination")] == ["failed_review"]
+
+
+def test_cli_takes_the_repository_or_its_coordination_directory(tmp_path, capsys) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    add_request(root, base, head)
+    for argv in (["--repo-root", str(root)], ["--root", str(root / "coordination")]):
+        assert coordination.main(argv) == 0
+        assert "PASS: current formal state valid" in capsys.readouterr().out
+    (root / "coordination/mailbox/sent/unexpected.md").write_bytes(b"x\n")
+    assert coordination.main(["--repo-root", str(root)]) == 1
+    assert "unsupported current mailbox entry" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("wrong", ("repository", "missing", "file"))
+def test_a_root_that_is_not_a_coordination_directory_is_fatal(tmp_path, wrong, capsys) -> None:
+    root = tmp_path / "repo"
+    init_repo(root)
+    (root / "coordination/mailbox/sent/unexpected.md").write_bytes(b"x\n")
+    (tmp_path / "coordination").write_bytes(b"")
+    target = {
+        "repository": root,
+        "missing": root / "elsewhere/coordination",
+        "file": tmp_path / "coordination",
+    }[wrong]
+    assert [issue.kind for issue in coordination.run(target)] == ["invalid_coordination_root"]
+    assert coordination.main(["--root", str(target)]) == 1
+    assert "FAIL: 1 fatal" in capsys.readouterr().out
+
+
+def test_cli_names_itself_and_refuses_both_locations(tmp_path, capsys) -> None:
+    with pytest.raises(SystemExit) as raised:
+        coordination.main(["--help"])
+    assert raised.value.code == 0
+    assert capsys.readouterr().out.startswith("usage: bin/pipeline check coordination ")
+    with pytest.raises(SystemExit) as raised:
+        coordination.main(["--repo-root", str(tmp_path), "--root", str(tmp_path)])
+    assert raised.value.code == 2
+    assert "bin/pipeline check coordination: error:" in capsys.readouterr().err
 
 
 def test_stale_supersession_cannot_clear_an_open_fail(tmp_path) -> None:

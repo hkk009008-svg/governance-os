@@ -5,57 +5,41 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import os
 import re
-import stat
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Collection, Iterator
 
 import compact_pair_loop
+import git_runner
 import protocol_mailbox
+import safe_io
 
 
 ROOT = Path(__file__).resolve().parent.parent
-FORMAL_REVIEW_KINDS = frozenset({"verify-request", "verification-report"})
+# Compatibility name: the envelope grammar lives in protocol_mailbox.
+FORMAL_REVIEW_KINDS = protocol_mailbox.FORMAL_REVIEW_KINDS
 _LOCK_NAME = "pipeline-mailbox-writer.lock"
-_GIT_ENV = {
-    "PATH": "/usr/bin:/bin",
-    "LANG": "C",
-    "LC_ALL": "C",
-    "HOME": "/var/empty",
-    "XDG_CONFIG_HOME": "/var/empty",
-    "GIT_CONFIG_NOSYSTEM": "1",
-    "GIT_CONFIG_GLOBAL": "/dev/null",
-}
 
 
 class MailboxWriterError(RuntimeError):
     pass
 
 
-def sanitized_git_environment() -> dict[str, str]:
-    return dict(_GIT_ENV)
-
-
 def _git(root: Path, *arguments: str, input_bytes: bytes | None = None) -> bytes:
-    import subprocess
+    """Run one hermetic Git command with literal pathspecs; failures raise."""
 
-    result = subprocess.run(
-        [
-            "/usr/bin/git",
-            "--no-replace-objects",
-            "--literal-pathspecs",
-            "-C",
-            str(root),
-            *arguments,
-        ],
-        input=input_bytes,
-        capture_output=True,
-        check=False,
-        env=sanitized_git_environment(),
-    )
+    try:
+        result = git_runner.run_git(
+            root,
+            ("--literal-pathspecs", *arguments),
+            mode="authority",
+            input_data=input_bytes,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise MailboxWriterError(f"git {arguments[0]} timed out") from exc
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()
         raise MailboxWriterError(detail or f"git {arguments[0]} failed")
@@ -64,9 +48,12 @@ def _git(root: Path, *arguments: str, input_bytes: bytes | None = None) -> bytes
 
 @contextlib.contextmanager
 def writer_fence(repo_root: Path | str) -> Iterator[None]:
-    # Read-only admission uses the envelope parser on Windows too. Require
-    # POSIX locking only when actually entering the writer.
-    import fcntl
+    """Serialize writers on one lock file in the Git common directory.
+
+    Linked worktrees share the common directory, so they share the lock.
+    The lock is safe_io's, so this module needs no POSIX-only import and
+    read-only admission can import it on Windows too.
+    """
 
     root = Path(repo_root).resolve(strict=True)
     common = Path(
@@ -74,28 +61,18 @@ def writer_fence(repo_root: Path | str) -> Iterator[None]:
         .decode("utf-8", "strict")
         .strip()
     ).resolve(strict=True)
-    descriptor = os.open(
-        common / _LOCK_NAME,
-        os.O_CREAT
-        | os.O_RDWR
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
-    try:
-        os.fchmod(descriptor, 0o600)
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise MailboxWriterError("writer lock is not a regular file")
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(safe_io.exclusive_lock(common / _LOCK_NAME))
+        except safe_io.SafeIOError as exc:
+            raise MailboxWriterError(f"writer lock refused: {exc}") from exc
         yield
-    finally:
-        os.close(descriptor)
 
 
 def new_write_envelope_problem(kind: str, sender: str, recipient: str) -> str | None:
-    if kind not in FORMAL_REVIEW_KINDS:
-        return "Git mailbox accepts only verify-request and verification-report"
-    return protocol_mailbox.formal_review_route_problem(kind, sender, recipient)
+    """Compatibility name for protocol_mailbox.new_write_envelope_problem."""
+
+    return protocol_mailbox.new_write_envelope_problem(kind, sender, recipient)
 
 
 def validate_event_envelope_bytes(
@@ -105,58 +82,29 @@ def validate_event_envelope_bytes(
     *,
     kinds: Collection[str] | None = None,
 ) -> re.Match[str]:
-    match = protocol_mailbox.EVENT_NAME_RE.fullmatch(Path(relative).name)
-    if match is None or Path(relative).parent.as_posix() != "coordination/mailbox/sent":
-        raise MailboxWriterError("artifact path is not canonical")
-    if len(raw) > compact_pair_loop.MAX_EVENT_BYTES or b"\x00" in raw:
-        raise MailboxWriterError("artifact is not one bounded text event")
+    """Compatibility wrapper: the grammar is protocol_mailbox's.
+
+    Without ``kinds`` the registry is read from ``root``'s checkout.
+    """
+
+    allowed = kinds if kinds is not None else protocol_mailbox.load_known_kinds(root)
     try:
-        lines = raw.decode("utf-8", "strict").splitlines()
-    except UnicodeDecodeError as exc:
-        raise MailboxWriterError("artifact is not UTF-8") from exc
-    allowed = frozenset(kinds) if kinds is not None else protocol_mailbox.load_known_kinds(root)
-    if match.group("kind") not in allowed:
-        raise MailboxWriterError("artifact kind is not registered")
-    stamp = match.group("stamp")
-    when = stamp[:11] + stamp[11:19].replace("-", ":") + "Z"
-    sender = match.group("sender")
-    recipient = match.group("recipient")
-    expected_header = f"# {sender.capitalize()} → {recipient.capitalize()}: "
-    expected_envelope_online = f"**When:** {when} · **From:** {sender} (online)"
-    expected_envelope_plain = f"**When:** {when} · **From:** {sender}"
-    if (
-        len(lines) < 5
-        or not lines[0].startswith(expected_header)
-        or lines[1] != ""
-        or (lines[2] != expected_envelope_online and lines[2] != expected_envelope_plain)
-        or lines[3] != ""
-        or sum(line.startswith("# ") for line in lines) != 1
-        or sum(line.startswith("**When:** ") for line in lines) != 1
-    ):
-        raise MailboxWriterError("artifact envelope does not match filename")
-    cursor_lines = sum(line.startswith("Cursor at send: ") for line in lines)
-    if cursor_lines > 1:
-        raise MailboxWriterError("artifact envelope has duplicate cursor declaration")
-    if cursor_lines == 1 and lines[-1] != "Cursor at send: cursorless":
-        raise MailboxWriterError("artifact envelope cursor must be cursorless at end")
-    return match
+        return protocol_mailbox.validate_event_envelope_bytes(raw, relative, kinds=allowed)
+    except protocol_mailbox.EnvelopeError as exc:
+        raise MailboxWriterError(str(exc)) from exc
 
 
 def validate_event_candidate_bytes(root: Path, raw: bytes, relative: str) -> None:
-    match = validate_event_envelope_bytes(root, raw, relative)
-    problem = new_write_envelope_problem(
-        match.group("kind"), match.group("sender"), match.group("recipient")
-    )
-    if problem:
-        raise MailboxWriterError(problem)
+    """Refuse an artifact that a new write may not publish.
+
+    The rules are ``compact_pair_loop.new_artifact_violations``, the same
+    judgement ``bin/pipeline review validate`` gives, so the two cannot
+    disagree about a candidate.
+    """
+
     try:
-        if match.group("kind") == "verify-request":
-            request = compact_pair_loop._parse_request_bytes(root, relative, raw, "")
-            violations = compact_pair_loop.validate_request_candidate(root, request)
-        else:
-            report = compact_pair_loop._parse_report_bytes(root, relative, raw)
-            violations = compact_pair_loop.validate_report(root, report)
-    except compact_pair_loop.CompactPairError as exc:
+        violations = compact_pair_loop.new_artifact_violations(root, relative, raw)
+    except (compact_pair_loop.CompactPairError, subprocess.TimeoutExpired) as exc:
         raise MailboxWriterError(str(exc)) from exc
     if violations:
         raise MailboxWriterError("; ".join(violations))
@@ -165,13 +113,7 @@ def validate_event_candidate_bytes(root: Path, raw: bytes, relative: str) -> Non
 def _event_bytes(
     stamp: str, sender: str, recipient: str, subject: str, body: str
 ) -> bytes:
-    when = stamp[:11] + stamp[11:19].replace("-", ":") + "Z"
-    content = (
-        f"# {sender.capitalize()} → {recipient.capitalize()}: {subject}\n\n"
-        f"**When:** {when} · **From:** {sender} (online)\n\n"
-        f"{body.rstrip()}\n\nCursor at send: cursorless\n"
-    )
-    return content.encode("utf-8")
+    return protocol_mailbox.event_bytes(stamp, sender, recipient, subject, body)
 
 
 def publish(
@@ -197,27 +139,17 @@ def publish(
     with writer_fence(root):
         if _git(root, "ls-files", "--stage", "--", relative):
             raise MailboxWriterError("artifact path already exists in the index")
-        flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_CLOEXEC", 0)
-            | getattr(os, "O_NOFOLLOW", 0)
-        )
+        # Binary and exclusive: the file on disk is exactly the blob staged
+        # below, on Windows as well, and an existing path is never replaced.
         try:
-            descriptor = os.open(destination, flags, 0o600)
+            # The reader refuses a path whose directories traverse a link; the
+            # writer must refuse the same path before it creates anything there.
+            safe_io.reject_linked_parents(root, relative)
+            safe_io.create_exclusive(destination, raw)
         except FileExistsError as exc:
             raise MailboxWriterError("timestamp collision; retry in one second") from exc
-        try:
-            view = memoryview(raw)
-            while view:
-                written = os.write(descriptor, view)
-                if written <= 0:
-                    raise MailboxWriterError("artifact write made no progress")
-                view = view[written:]
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        except safe_io.SafeIOError as exc:
+            raise MailboxWriterError(str(exc)) from exc
         try:
             blob = _git(root, "hash-object", "-w", "--stdin", input_bytes=raw).decode().strip()
             if re.fullmatch(r"[0-9a-f]{40,64}", blob) is None:
@@ -247,12 +179,17 @@ def send_main(argv: list[str] | None = None) -> int:
             recipient=arguments.recipient,
             kind=arguments.kind,
             subject=" ".join(arguments.subject),
-            body=sys.stdin.read(),
+            body=sys.stdin.read().lstrip("\ufeff"),  # byte order marks: see cli._prefer_utf8
         )
     except (MailboxWriterError, OSError, UnicodeError) as exc:
         print(f"mail send failed: {exc}", file=sys.stderr)
         return 4
-    print(f"created {relative} (staged; commit with explicit pathspec)")
+    # A plain `git commit` re-reads the worktree through clean filters; the
+    # review commands commit and then verify the committed blob instead.
+    print(
+        f"created {relative} (staged; for formal review prefer bin/pipeline "
+        "review publish or review accept, which verify the committed bytes)"
+    )
     return 0
 
 
