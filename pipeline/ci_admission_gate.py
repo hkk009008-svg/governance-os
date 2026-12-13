@@ -707,9 +707,10 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
             outcome.skipped_reports.append(
                 (path, f"verdict {report.verdict} does not admit")
             )
-            # The parser refuses any publisher outside the formal reviewers
-            # (protocol_mailbox.formal_review_route_problem), so every parsed
-            # FAIL is a formal reviewer's.
+            # Only reports that passed validation reach here, and validation
+            # refuses a publisher who is not the reviewer the request names
+            # (compact_pair_loop.validate_report), so every counted FAIL is
+            # the requested reviewer's.
             if report.verdict == "FAIL":
                 failed_commits = _coverage_commits(
                     root, report, request, reports_by_ref

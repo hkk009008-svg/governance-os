@@ -10,4 +10,4 @@ python C:/governance-os/pipeline/cli.py team call --repo-root C:/governance-os -
 
 Add `--stdin` and pipe a UTF-8 JSON object for `team_wait` or `team_send`; see [Windows instructions](../../../../docs/windows.md#one-shot-team-calls).
 
-Member labels are routing identifiers, not cryptographic attestation. AGY may author, test, and challenge, while formal review verdicts remain with non-author Codex or Claude (`AGENTS.md`, `DECISIONS.md` D4).
+Member labels are routing identifiers, not cryptographic attestation. AGY may author, test, challenge, and sign formal review verdicts under the same rules as Codex and Claude; no member signs a range it helped write (`AGENTS.md`, `DECISIONS.md` D4).
