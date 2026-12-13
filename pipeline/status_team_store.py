@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+import time
 from pathlib import Path
 
 import team_store
@@ -101,7 +102,7 @@ def _copy_consistent_store(store: Path, snapshot: Path) -> bool:
     """Copy one stable main/WAL pair without touching the shared database."""
 
     wal, snapshot_wal = Path(f"{store}-wal"), Path(f"{snapshot}-wal")
-    for _attempt in range(8):
+    for attempt in range(8):
         try:
             before = (_fingerprint(store), _fingerprint(wal))
             if before[0] is None:
@@ -114,6 +115,11 @@ def _copy_consistent_store(store: Path, snapshot: Path) -> bool:
             copied = (_fingerprint(snapshot), _fingerprint(snapshot_wal))
             after = (_fingerprint(store), _fingerprint(wal))
         except (FileNotFoundError, RuntimeError):
+            continue
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(0.005 * (attempt + 1))
             continue
         if before == after and tuple(map(_content, before)) == tuple(
             map(_content, copied)

@@ -70,6 +70,78 @@ def test_existing_directory_requires_inheritable_acl(tmp_path, monkeypatch):
         team_windows.validate_private(tmp_path)
 
 
+@pytest.mark.parametrize(
+    "grants",
+    [
+        # SYSTEM has (OI)(CI) full control, while the owner only has non-inheritable access.
+        lambda user: [(0, 0x001F01FF, user), (0x03, 0x001F01FF, team_windows._SYSTEM)],
+        # Administrators has (OI)(CI) full control, while the owner is a normal user.
+        lambda user: [(0, 0x001F01FF, user), (0x03, 0x001F01FF, team_windows._ADMINS)],
+        # Owner has (OI)(CI) read-only access, so child SQLite WAL/SHM files would not be writable.
+        lambda user: [(0, 0x001F01FF, user), (0x03, 0x001200A9, user)],
+        lambda user: [(0, 0x001F01FF, user), (0x03, 0x001200A9, team_windows._OWNER_RIGHTS)],
+    ],
+)
+def test_existing_directory_requires_inheritable_owner_read_and_write_acl(
+    tmp_path, monkeypatch, grants,
+):
+    user, _ = team_windows._current_user()
+    monkeypatch.setattr(team_windows, "_security", lambda *_: (user, grants(user)))
+    with pytest.raises(ValueError, match="pass its Windows ACL"):
+        team_windows.validate_private(tmp_path)
+    # Positive control: inheritable owner modify rights satisfy child SQLite/WAL creation.
+    monkeypatch.setattr(
+        team_windows, "_security",
+        lambda *_: (user, [(0x03, 0x001301BF, user)]),
+    )
+    team_windows.validate_private(tmp_path)
+
+
+def test_real_win32_dacl_with_only_system_inheritable_access_is_refused(tmp_path):
+    user, _ = team_windows._current_user()
+    broken = tmp_path / "broken_inherit"
+    broken.mkdir()
+    icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+    subprocess.run([icacls, broken, "/inheritance:r"], check=True, capture_output=True)
+    subprocess.run(
+        [icacls, broken, "/remove", f"*{team_windows._OWNER_RIGHTS}"],
+        check=True, capture_output=True,
+    )
+    subprocess.run(
+        [icacls, broken, "/grant:r", f"*{user}:(F)", f"*{team_windows._SYSTEM}:(OI)(CI)(F)"],
+        check=True, capture_output=True,
+    )
+    with pytest.raises(ValueError, match="pass its Windows ACL"):
+        team_windows.validate_private(broken)
+
+
+def test_split_token_elevation_refuses_administrators_owner_and_direct_directory_creation(
+    tmp_path, monkeypatch,
+):
+    user, _ = team_windows._current_user()
+    target = tmp_path / "admin_owned"
+    target.mkdir()
+    monkeypatch.setattr(team_windows, "_current_user", lambda: (user, True))
+    monkeypatch.setattr(team_windows, "_elevation_type", lambda: 2)
+    monkeypatch.setattr(
+        team_windows, "_security",
+        lambda *_a, **_k: (team_windows._ADMINS, [(0x03, 0x001F01FF, team_windows._ADMINS)]),
+    )
+    with pytest.raises(ValueError, match="owned by the current Windows user"):
+        team_windows.validate_private(target)
+    with pytest.raises(ValueError, match="owned by the current Windows user"):
+        team_windows.validate_repository_owner(target)
+
+    uncreated = tmp_path / "elevated_direct"
+    with pytest.raises(ValueError, match="elevated .*Run as administrator"):
+        team_windows.secure_directory(uncreated)
+    assert not uncreated.exists()
+
+    # Non-split elevated tokens (Type 1: UAC disabled / built-in Administrator) remain supported.
+    monkeypatch.setattr(team_windows, "_elevation_type", lambda: 1)
+    team_windows.validate_private(target)
+
+
 def test_directory_junction_is_refused(tmp_path):
     import _winapi
 

@@ -374,3 +374,51 @@ def test_status_refuses_a_store_bound_to_another_repository(repo_factory) -> Non
     with pytest.raises(team.TeamError) as refused:
         team.Team(repo, "codex")
     assert str(refused.value) == observed["detail"]
+
+
+def test_status_snapshot_retries_transient_permission_error_and_preserves_persistent_one(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    member = team.Team(repo, "codex")
+    member.send("claude", "transient lock check", idempotency_key="win-perm-retry")
+    real_copyfile = shutil.copyfile
+    calls = 0
+
+    def flaky_copyfile(src, dst, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise PermissionError(13, "transient Windows sharing violation", str(src))
+        return real_copyfile(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copyfile", flaky_copyfile)
+    observed = status.collect_team_transport(repo)
+    assert observed["state"] == "ready", observed
+    assert observed["pending"]["claude"] == 1
+    assert calls >= 3
+
+    real_fingerprint = status_team_store._fingerprint
+    fp_calls = 0
+
+    def flaky_fingerprint(path: Path):
+        nonlocal fp_calls
+        fp_calls += 1
+        if fp_calls == 1:
+            raise PermissionError(13, "transient WAL pending-delete lock", str(path))
+        return real_fingerprint(path)
+
+    monkeypatch.setattr(shutil, "copyfile", real_copyfile)
+    monkeypatch.setattr(status_team_store, "_fingerprint", flaky_fingerprint)
+    observed_fp = status.collect_team_transport(repo)
+    assert observed_fp["state"] == "ready", observed_fp
+    assert fp_calls >= 2
+    monkeypatch.setattr(status_team_store, "_fingerprint", real_fingerprint)
+
+    def denied_copyfile(src, dst, *args, **kwargs):
+        raise PermissionError(13, "persistent ACL denial", str(src))
+
+    monkeypatch.setattr(shutil, "copyfile", denied_copyfile)
+    denied = status.collect_team_transport(repo)
+    assert denied["state"] == "unavailable"
+    assert "persistent ACL denial" in denied["detail"]
+    assert "stayed busy" not in denied["detail"]

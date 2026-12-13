@@ -161,7 +161,7 @@ def _security(path: Path, *, owner_only: bool = False) -> tuple[str, list[tuple[
 
 def _assert_user_owner(owner: str) -> str:
     user, elevated = _current_user()
-    if owner != user and not (owner == _ADMINS and elevated):
+    if owner != user and not (owner == _ADMINS and elevated and _elevation_type() != 2):
         raise ValueError("team transport path must be owned by the current Windows user")
     return user
 
@@ -200,18 +200,25 @@ def validate_private(path: Path, *, known_folder: bool = False) -> None:
     if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
         raise ValueError("private team storage requires a regular file or directory")
     owner, grants = _security(path)
+    user = _assert_user_owner(owner)
     # Python's 0o700 DACL uses OWNER RIGHTS, which denotes the owner verified here.
-    trusted = {_assert_user_owner(owner), _ADMINS, _SYSTEM, _OWNER_RIGHTS}
+    owner_sids = {user, owner, _OWNER_RIGHTS}
+    trusted = owner_sids | {_ADMINS, _SYSTEM}
     # Include inherit-only grants: SQLite's new WAL/SHM files inherit these.
     if any(
         mask and sid not in trusted and not (known_folder and _app_container(sid))
         for _, mask, sid in grants
     ):
         raise ValueError("private team storage grants access to another Windows principal")
-    if stat.S_ISDIR(info.st_mode) and not any(
-        flags & 0x03 == 0x03 and not (flags & 0x04) and mask for flags, mask, _ in grants
-    ):
-        raise ValueError("private team directory must pass its Windows ACL to child files and directories")
+    if stat.S_ISDIR(info.st_mode):
+        inherited = 0
+        for flags, mask, sid in grants:
+            if flags & 0x03 == 0x03 and not (flags & 0x04) and sid in owner_sids:
+                inherited |= mask
+        has_read = bool(inherited & 0x90000000 or inherited & 0x00000001)
+        has_write = bool(inherited & 0x50000000 or inherited & 0x00000006 == 0x00000006)
+        if not (has_read and has_write):
+            raise ValueError("private team directory must pass its Windows ACL to child files and directories")
 
 
 def validate_repository_owner(common_dir: Path) -> None:
@@ -242,11 +249,22 @@ def validate_owned(path: Path, kind, *, private: bool = False):
     return info
 
 
+def _refuse_split_elevation() -> None:
+    if _elevation_type() == 2:
+        raise ValueError(
+            "the desktop team mailbox cannot be opened from an elevated (Run as "
+            "administrator) Windows process: files it creates would belong to "
+            "Administrators and lock out this user's normal sessions; run it without "
+            "elevation"
+        )
+
+
 def secure_directory(path: Path) -> None:
     """Create with a private inheritable DACL, or validate an existing directory."""
     path = Path(path)
     if sys.version_info < (3, 13):
         raise ValueError("private Windows team storage requires Python 3.13 or newer")
+    _refuse_split_elevation()
     try:
         path.mkdir(mode=0o700)
     except FileExistsError:
@@ -262,13 +280,8 @@ def user_store_root(*, create: bool = True) -> Path:
     A UAC-elevated process may not create or write the store: what it creates is
     owned by Administrators, which this user's normal sessions then refuse.
     """
-    if create and _elevation_type() == 2:
-        raise ValueError(
-            "the desktop team mailbox cannot be opened from an elevated (Run as "
-            "administrator) Windows process: files it creates would belong to "
-            "Administrators and lock out this user's normal sessions; run it without "
-            "elevation"
-        )
+    if create:
+        _refuse_split_elevation()
     local = _known_folder(_LOCAL_APP_DATA)
     validate_private(local, known_folder=True)
     root = local / "PipelineDesktopTeam"
