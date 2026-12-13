@@ -345,15 +345,21 @@ def validate_private(path: Path, *, known_folder: bool = False) -> None:
     ):
         raise ValueError("private team storage grants access to another Windows principal")
     token_denies, restricted = _token_security()
-    if restricted is not None and not (owner_allow_sids & restricted):
-        raise ValueError("restricted Windows token lacks owner access to private team storage")
     deny_sids = set(token_denies) | {user, owner, _OWNER_RIGHTS}
-    if not _has_direct_access(aces, owner_allow_sids, deny_sids):
-        raise ValueError("private team storage requires owner read/write access")
-    if stat.S_ISDIR(info.st_mode) and not _has_inherited_child_access(
-        aces, owner_allow_sids, deny_sids
-    ):
-        raise ValueError("private team directory must pass its Windows ACL to child files and directories")
+    allow_sets = [owner_allow_sids]
+    if restricted is not None:
+        # Windows runs a second independent access check against restricting SIDs alone.
+        restricted_allow = set(restricted) & owner_allow_sids
+        if owner in restricted:
+            restricted_allow.add(_OWNER_RIGHTS)
+        allow_sets.append(restricted_allow)
+    for allow_sids in allow_sets:
+        if not _has_direct_access(aces, allow_sids, deny_sids):
+            raise ValueError("private team storage requires owner read/write access")
+        if stat.S_ISDIR(info.st_mode) and not _has_inherited_child_access(
+            aces, allow_sids, deny_sids
+        ):
+            raise ValueError("private team directory must pass its Windows ACL to child files and directories")
 
 
 def validate_repository_owner(common_dir: Path) -> None:

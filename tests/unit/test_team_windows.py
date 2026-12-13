@@ -75,7 +75,7 @@ def test_existing_directory_requires_inheritable_acl(tmp_path, monkeypatch):
     [
         # SYSTEM has (OI)(CI) full control, while the owner only has non-inheritable access.
         lambda user: [(0, 0x001F01FF, user), (0x03, 0x001F01FF, team_windows._SYSTEM)],
-        # Administrators has (OI)(CI) full control, while the owner is a normal user.
+        # Administrators has (OI)(CI) full control, while the owner is a normal non-elevated user.
         lambda user: [(0, 0x001F01FF, user), (0x03, 0x001F01FF, team_windows._ADMINS)],
         # Owner has (OI)(CI) read-only access, so child SQLite WAL/SHM files would not be writable.
         lambda user: [(0, 0x001F01FF, user), (0x03, 0x001200A9, user)],
@@ -86,6 +86,8 @@ def test_existing_directory_requires_inheritable_owner_read_and_write_acl(
     tmp_path, monkeypatch, grants,
 ):
     user, _ = team_windows._current_user()
+    monkeypatch.setattr(team_windows, "_current_user", lambda: (user, False))
+    monkeypatch.setattr(team_windows, "_elevation_type", lambda: 3)
     monkeypatch.setattr(team_windows, "_security", lambda *_: (user, grants(user)))
     with pytest.raises(ValueError, match="pass its Windows ACL"):
         team_windows.validate_private(tmp_path)
@@ -97,22 +99,47 @@ def test_existing_directory_requires_inheritable_owner_read_and_write_acl(
     team_windows.validate_private(tmp_path)
 
 
-def test_real_win32_dacl_with_only_system_inheritable_access_is_refused(tmp_path):
+def test_non_split_elevated_admin_accepts_inheritable_administrators_acl(tmp_path, monkeypatch):
     user, _ = team_windows._current_user()
-    broken = tmp_path / "broken_inherit"
-    broken.mkdir()
-    icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
-    subprocess.run([icacls, broken, "/inheritance:r"], check=True, capture_output=True)
-    subprocess.run(
-        [icacls, broken, "/remove", f"*{team_windows._OWNER_RIGHTS}"],
-        check=True, capture_output=True,
+    monkeypatch.setattr(team_windows, "_current_user", lambda: (user, True))
+    monkeypatch.setattr(team_windows, "_elevation_type", lambda: 1)
+    monkeypatch.setattr(
+        team_windows, "_security",
+        lambda *_: (user, [(0, 0x001F01FF, user), (0x03, 0x001F01FF, team_windows._ADMINS)]),
     )
-    subprocess.run(
-        [icacls, broken, "/grant:r", f"*{user}:(F)", f"*{team_windows._SYSTEM}:(OI)(CI)(F)"],
-        check=True, capture_output=True,
+    team_windows.validate_private(tmp_path)
+
+
+def test_restricted_token_evaluates_restricting_sids_independently(tmp_path, monkeypatch):
+    user, _ = team_windows._current_user()
+    denies, _ = team_windows._token_security()
+    monkeypatch.setattr(team_windows, "_current_user", lambda: (user, True))
+    monkeypatch.setattr(team_windows, "_elevation_type", lambda: 1)
+    monkeypatch.setattr(team_windows, "_token_security", lambda: (denies, frozenset({user})))
+
+    # Administrators-only grant passes the primary non-split check, but fails the restricting-SIDs pass.
+    monkeypatch.setattr(
+        team_windows, "_security",
+        lambda *_: (user, [(0x03, 0x001F01FF, team_windows._ADMINS)]),
     )
-    with pytest.raises(ValueError, match="pass its Windows ACL"):
-        team_windows.validate_private(broken)
+    with pytest.raises(ValueError, match="owner read/write access"):
+        team_windows.validate_private(tmp_path)
+
+    # OWNER RIGHTS on an Administrators-owned directory does not match a token restricted solely to user.
+    monkeypatch.setattr(
+        team_windows, "_security",
+        lambda *_: (team_windows._ADMINS, [(0x03, 0x001F01FF, team_windows._OWNER_RIGHTS)]),
+    )
+    with pytest.raises(ValueError, match="owner read/write access"):
+        team_windows.validate_private(tmp_path)
+
+    # User-owned directory with OWNER RIGHTS or explicit user Modify passes both checks.
+    for sid in (team_windows._OWNER_RIGHTS, user):
+        monkeypatch.setattr(
+            team_windows, "_security",
+            lambda *_, granted=sid: (user, [(0x03, 0x001301BF, granted)]),
+        )
+        team_windows.validate_private(tmp_path)
 
 
 def _icacls(path: Path, *args: str) -> None:
@@ -120,27 +147,53 @@ def _icacls(path: Path, *args: str) -> None:
     subprocess.run([icacls, path, *args], check=True, capture_output=True)
 
 
+def test_real_win32_dacl_with_only_system_inheritable_access_is_refused(tmp_path):
+    user, _ = team_windows._current_user()
+    broken = tmp_path / "broken_inherit"
+    broken.mkdir()
+    _icacls(broken, "/inheritance:r")
+    _icacls(broken, "/remove", f"*{team_windows._OWNER_RIGHTS}", f"*{team_windows._ADMINS}")
+    _icacls(broken, "/grant:r", f"*{user}:(F)", f"*{team_windows._SYSTEM}:(OI)(CI)(F)")
+    _, aces = team_windows._dacl(broken)
+    assert [(k, f & 0x0F, s) for k, f, _, s in aces if f & 0x03] == [
+        (0, 0x03, team_windows._SYSTEM)
+    ]
+    with pytest.raises(ValueError, match="pass its Windows ACL"):
+        team_windows.validate_private(broken)
+
+
 @pytest.mark.parametrize(
-    ("name", "child_grant", "deny_spec"),
+    ("name", "child_grant", "deny_kind"),
     [
         ("raw_data_bits_only", "(RD,WD,AD)", None),
-        ("group_deny_write", "(M)", "*S-1-5-32-545:(OI)(CI)(IO)(WD)"),
-        ("creator_owner_deny_write", "(M)", "*S-1-3-0:(OI)(CI)(IO)(WD)"),
+        ("group_deny_write", "(M)", "token_group"),
+        ("creator_owner_deny_write", "(M)", "creator_owner"),
     ],
 )
 def test_real_win32_child_sidecar_lockout_masks_and_denies_are_refused(
-    tmp_path, name, child_grant, deny_spec,
+    tmp_path, name, child_grant, deny_kind,
 ):
     import team_store
 
     user, _ = team_windows._current_user()
+    token_denies, _ = team_windows._token_security()
+    group_sid = "S-1-5-32-545" if "S-1-5-32-545" in token_denies else "S-1-5-11"
+    assert group_sid in token_denies
+
     directory = tmp_path / name
     directory.mkdir()
     _icacls(directory, "/inheritance:r", "/grant:r", f"*{user}:(F)")
-    _icacls(directory, "/remove", f"*{team_windows._OWNER_RIGHTS}")
+    _icacls(directory, "/remove", f"*{team_windows._OWNER_RIGHTS}", f"*{team_windows._ADMINS}")
     _icacls(directory, "/grant", f"*{user}:(OI)(CI)(IO){child_grant}")
-    if deny_spec is not None:
-        _icacls(directory, "/deny", deny_spec)
+    if deny_kind == "token_group":
+        _icacls(directory, "/deny", f"*{group_sid}:(OI)(CI)(IO)(WD)")
+    elif deny_kind == "creator_owner":
+        _icacls(directory, "/deny", f"*{team_windows._CREATOR_OWNER}:(OI)(CI)(IO)(WD)")
+
+    _, dir_aces = team_windows._dacl(directory)
+    assert [s for k, f, _, s in dir_aces if k == 0 and (f & 0x03) and s != team_windows._SYSTEM] == [user]
+    if deny_kind is not None:
+        assert any(k == 1 and (f & 0x03) for k, f, _, _ in dir_aces)
 
     with pytest.raises(ValueError, match="pass its Windows ACL"):
         team_windows.secure_directory(directory)
@@ -153,11 +206,18 @@ def test_real_win32_child_sidecar_lockout_masks_and_denies_are_refused(
     wal = Path(f"{db}-wal")
     wal.write_bytes(b"")
     _icacls(wal, "/inheritance:r", "/grant:r", f"*{user}:{child_grant}")
-    _icacls(wal, "/remove", f"*{team_windows._OWNER_RIGHTS}")
-    if deny_spec is not None:
-        _icacls(wal, "/deny", "*S-1-5-32-545:(WD)")
-    with pytest.raises(ValueError, match="owner read/write access"):
-        team_store._validate_windows_store(db)
+    _icacls(wal, "/remove", f"*{team_windows._OWNER_RIGHTS}", f"*{team_windows._ADMINS}")
+    if deny_kind is not None:
+        _icacls(wal, "/deny", f"*{group_sid}:(WD)")
+    _, wal_aces = team_windows._dacl(wal)
+    assert [s for k, _, _, s in wal_aces if k == 0 and s != team_windows._SYSTEM] == [user]
+    if deny_kind is not None:
+        assert any(k == 1 and s == group_sid for k, _, _, s in wal_aces)
+    try:
+        with pytest.raises(ValueError, match="owner read/write access"):
+            team_store._validate_windows_store(db)
+    finally:
+        _icacls(wal, "/reset")
 
 
 @pytest.mark.parametrize(
@@ -333,15 +393,40 @@ def test_validate_owned_private_refuses_each_foreign_modify_right(tmp_path, monk
 
 
 def test_elevated_process_creates_no_mailbox(tmp_path, monkeypatch):
+    user, _ = team_windows._current_user()
     local = tmp_path / "Local"
     team_windows.secure_directory(local)
+    real_dacl = team_windows._dacl
+
+    def user_owned_local(path: Path, *, owner_only: bool = False):
+        owner, aces = real_dacl(path, owner_only=owner_only)
+        if Path(path) == local:
+            return user, aces
+        return owner, aces
+
     monkeypatch.setattr(team_windows, "_known_folder", lambda _: local)
     monkeypatch.setattr(team_windows, "_elevation_type", lambda: 2)
-    with pytest.raises(ValueError, match="elevated .*Run as administrator"):
-        team_windows.user_store_root()
-    assert list(local.iterdir()) == []
-    # Read-only inspection creates nothing and stays available.
-    assert team_windows.user_store_root(create=False) == local / "PipelineDesktopTeam"
+    with monkeypatch.context() as patch:
+        patch.setattr(team_windows, "_dacl", user_owned_local)
+        with pytest.raises(ValueError, match="elevated .*Run as administrator"):
+            team_windows.user_store_root()
+        assert list(local.iterdir()) == []
+        # Read-only inspection on a user-owned profile directory creates nothing and stays available.
+        assert team_windows.user_store_root(create=False) == local / "PipelineDesktopTeam"
+
+    # An Administrators-owned profile directory is refused under split-token elevation (type 2).
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            team_windows, "_dacl",
+            lambda path, *, owner_only=False: (
+                team_windows._ADMINS,
+                [] if owner_only else [(0, 0x03, 0x001F01FF, team_windows._ADMINS)],
+            ),
+        )
+        patch.setattr(team_windows, "_current_user", lambda: (user, True))
+        with pytest.raises(ValueError, match="owned by the current Windows user"):
+            team_windows.user_store_root(create=False)
+
     # Type 1 is a token without a split (UAC off, or a standard user): allowed.
     monkeypatch.setattr(team_windows, "_elevation_type", lambda: 1)
     assert team_windows.user_store_root().is_dir()
