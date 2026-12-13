@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import compact_pair_loop
-from codex_protocol_model import model_is_current_reviewer
+from codex_protocol_model import reviewer_id_is_eligible, selection_problem
 import git_runner
 import protocol_mailbox
 
@@ -207,7 +207,10 @@ def inspect_verify_review_state(
             violations = compact_pair_loop.validate_published_report(
                 root, report, commit, current_admission=incoming
             )
-            if approval and base is None and not model_is_current_reviewer(report.reviewer_model):
+            if approval and base is None and (
+                not reviewer_id_is_eligible(report.reviewer_model)
+                or selection_problem(report.reviewer_model, Path(path).name[:10], report.evidence)
+            ):
                 unverified.append(path)
             if violations:
                 raise compact_pair_loop.CompactPairError("; ".join(violations))
@@ -296,7 +299,7 @@ def run(
     for path in state.unverified_approvals:
         issues.append(CoordIssue(
             path, "admission_unverified", "ADVISORY",
-            f"{path} uses a retired reviewer. No integration ref was found. "
+            f"{path} has unverified approval eligibility. No integration ref was found. "
             "Run review land-check with an explicit base before treating a finding as closed.",
         ))
     for request in state.pending:

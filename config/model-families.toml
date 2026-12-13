@@ -1,20 +1,9 @@
 # config/model-families.toml — system-visible model ID → provider family.
 #
-# TRUST-GRANTING SCHEMA INPUT: this data feeds
-# codex_protocol_model.models_are_independent, which gates high-risk-control
-# review acceptance. Edits carry high-risk-control review class (the file is
-# an authority surface in pipeline/ci_admission_gate.py); the loader fails
-# closed on malformed content; unknown model IDs stay family-None and can
-# never satisfy a different-family claim. Semantics:
-#   - unknown model IDs may perform ordinary local work;
-#   - an unregistered ID whose name starts with a [family_prefixes] entry may
-#     author a request for that family (authors grant nothing), but only an
-#     exact active_reviewer_models entry may review;
-#   - a registered but retired ID stays retired; the prefix rule never
-#     revives it;
-#   - family difference is review-diversity evidence, not proof of literal
-#     independence;
-#   - high-risk authority never derives from a model label.
+# The trusted base sets eligible families. Each independent reviewer selects
+# the best available model for the task from the provider catalog and records
+# the actual ID and selection in the existing report. No release pin is needed.
+# Family membership and a declared ID alone cannot authorize an approval.
 schema_version = 1
 
 [review_admission]
@@ -43,13 +32,10 @@ active_author_models = [
     "gemini-3.8-flash-high",
     "gpt-oss-120b-medium",
 ]
-# One catalog-checked frontier ID per family for new reviews (2026-12-13).
-# Recheck for each review. Rotate here under the previously trusted policy.
-# https://developers.openai.com/api/docs/models
-# https://platform.claude.com/docs/en/models/overview
-active_reviewer_models = ["claude-fable-5-2", "gpt-6.3-astra"]
-# Preserve historical verdicts across rotation without allowing fallback.
-previous_reviewer_models = [
+# Known retired identities stay readable in older verdicts. This is an
+# exclusion list. New frontier releases require no change here.
+retired_reviewer_models = [
+    "gpt-6.2-astra",
     "claude-opus-5",
     "claude-fable-5",
     "claude-fable-5-1",
@@ -72,7 +58,7 @@ previous_reviewer_models = [
 "xai-" = "grok"
 
 # Name prefixes that admit an unregistered point release as an author of its
-# family. Reviewer admission ignores this table.
+# family. New reviewer IDs also need canonical spelling and selection evidence.
 [family_prefixes]
 "claude-" = "claude"
 "gpt-" = "gpt"
@@ -82,6 +68,7 @@ previous_reviewer_models = [
 [families]
 "claude-fable-5-2" = "claude"
 "gpt-6.3-astra" = "gpt"
+"gpt-6.2-astra" = "gpt"
 "claude-fable-5" = "claude"
 "claude-fable-5-1" = "claude"
 "claude-opus-5" = "claude"

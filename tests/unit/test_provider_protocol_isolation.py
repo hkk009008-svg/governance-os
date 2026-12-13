@@ -7,6 +7,7 @@ import tomllib
 from pathlib import Path
 
 import codex_protocol_model as protocol_model
+from formal_review_support import CLAUDE_REVIEWER
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,7 +53,7 @@ def test_agy_models_may_author_but_not_issue_the_accepting_review() -> None:
         "gpt-5.6-luna", "gemini-3.8-flash-high"
     )
     assert protocol_model.models_are_current_review_pair(
-        "gemini-3.8-flash-high", protocol_model.frontier_reviewer("claude")
+        "gemini-3.8-flash-high", CLAUDE_REVIEWER
     )
 
 
@@ -60,5 +61,5 @@ def test_formal_review_pair_remains_claude_and_gpt_only() -> None:
     assert protocol_model.CURRENT_REVIEW_FAMILIES == frozenset({"claude", "gpt"})
     assert not protocol_model.models_are_current_review_pair("gpt-5.6-luna", "opus[1m]")
     assert protocol_model.models_are_current_review_pair(
-        "gpt-5.6-luna", protocol_model.frontier_reviewer("claude")
+        "gpt-5.6-luna", CLAUDE_REVIEWER
     )

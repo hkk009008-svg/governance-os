@@ -19,19 +19,16 @@ def test_config_is_loaded_and_is_an_authority_surface() -> None:
     assert model.CURRENT_REVIEW_FAMILIES == {"claude", "gpt"}
 
 
-def test_every_current_model_is_registered() -> None:
-    current = model.CURRENT_AUTHOR_MODEL_IDS | model.CURRENT_REVIEWER_MODEL_IDS
-    assert current <= set(model.MODEL_ID_REGISTRY)
-    assert {model.MODEL_ID_REGISTRY[item] for item in model.CURRENT_REVIEWER_MODEL_IDS} == {
-        "claude",
-        "gpt",
-    }
+def test_author_and_retired_identity_tables_are_explicit() -> None:
+    assert model.CURRENT_AUTHOR_MODEL_IDS <= set(model.MODEL_ID_REGISTRY)
+    assert model.RETIRED_REVIEWER_IDS <= set(model.MODEL_ID_REGISTRY)
+    assert all(not model.reviewer_id_is_eligible(item) for item in model.RETIRED_REVIEWER_IDS)
 
 
 def test_unadmitted_registered_models_do_not_gain_review_authority() -> None:
     assert model.model_family("grok-4.6") == "grok"
     assert not model.model_is_current_author("grok-4.6")
-    assert not model.model_is_current_reviewer("grok-4.6")
+    assert not model.reviewer_id_is_eligible("grok-4.6")
 
 
 def test_family_prefixes_cover_the_registered_families_only() -> None:
@@ -41,4 +38,4 @@ def test_family_prefixes_cover_the_registered_families_only() -> None:
     assert set(model.MODEL_FAMILY_PREFIXES.values()) == set(model.MODEL_PROVIDER_FAMILIES.values())
     assert model.CURRENT_AUTHOR_FAMILIES == {"claude", "gpt", "gemini"}
     assert model.model_is_historical_reviewer("claude-fable-5-1")
-    assert not model.model_is_current_reviewer("claude-fable-5-1")
+    assert not model.reviewer_id_is_eligible("claude-fable-5-1")

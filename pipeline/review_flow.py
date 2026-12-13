@@ -18,7 +18,6 @@ from pathlib import Path
 
 import ci_admission_gate
 import compact_pair_loop
-from codex_protocol_model import frontier_reviewer
 import git_runner
 import mailbox_writer
 
@@ -287,15 +286,17 @@ def accept_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reviewer", required=True)
     parser.add_argument(
         "--reviewer-model", required=True,
-        help=("Exact running ID after checking the current provider catalog. "
-              f"Policy selects {frontier_reviewer('codex')} for Codex and "
-              f"{frontier_reviewer('claude')} for Claude. Stop on a mismatch."),
+        help="Exact running model ID. For GO/NITS, include the Frontier selection in Evidence.",
     )
     parser.add_argument("--verdict", required=True, choices=sorted(compact_pair_loop.VALID_VERDICTS))
     parser.add_argument("--subject", required=True)
     parser.add_argument("--request", help="request path; default: the one HEAD added")
     parser.add_argument("--findings-file", default="-")
-    parser.add_argument("--evidence-file")
+    parser.add_argument(
+        "--evidence-file",
+        help="Executed commands and results. For approval include one line: "
+             "Frontier: YYYY-MM-DD | model ID | provider catalog URL | effort | reason",
+    )
     parser.add_argument("--supersedes")
     arguments = parser.parse_args(argv)
     try:

@@ -606,12 +606,14 @@ def _basic_report_violations(
     if report_match.group("recipient") not in {request.author_member, "all"}:
         violations.append("report recipient does not match request author")
     if current_admission:
-        if not codex_protocol_model.model_is_current_reviewer(report.reviewer_model):
-            expected = codex_protocol_model.frontier_reviewer(request.reviewer_member)
-            violations.append(
-                f"Reviewer model is not currently admitted. Expected frontier ID {expected}. "
-                "Check the provider catalog and actual session. Leave open if they differ."
+        if not codex_protocol_model.reviewer_id_is_eligible(report.reviewer_model):
+            violations.append("Use an eligible exact frontier ID from the running reviewer session")
+        elif report.verdict in ADMITTING_VERDICTS:
+            problem = codex_protocol_model.selection_problem(
+                report.reviewer_model, Path(report.path).name[:10], report.evidence
             )
+            if problem:
+                violations.append(problem)
     elif not codex_protocol_model.model_is_historical_reviewer(report.reviewer_model):
         violations.append("Reviewer model has no review history in policy")
     if not codex_protocol_model.model_family_matches_member(
@@ -619,19 +621,10 @@ def _basic_report_violations(
     ):
         violations.append("reviewer model family does not match reviewer member")
     profile = codex_protocol_model.review_profile_for(request.risk_class)
-    pair_check = (
-        codex_protocol_model.models_are_current_review_pair
-        if current_admission else codex_protocol_model.models_are_independent
-    )
-    if profile.requires_different_model and not pair_check(
+    if profile.requires_different_model and not codex_protocol_model.models_are_independent(
         request.author_model, report.reviewer_model
     ):
-        if not codex_protocol_model.models_are_independent(request.author_model, report.reviewer_model):
-            violations.append("author and reviewer must use different admitted model families")
-        elif not codex_protocol_model.model_is_current_author(request.author_model):
-            violations.append("author model is not currently admitted")
-        elif codex_protocol_model.model_is_current_reviewer(report.reviewer_model):
-            violations.append("model pair is not currently admitted")
+        violations.append("author and reviewer must use different admitted model families")
     if profile.requires_abuse_class_assessment:
         if not request.abuse_class_assessment:
             violations.append("high-risk-control request lacks Abuse Class Assessment")

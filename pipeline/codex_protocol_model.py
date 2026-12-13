@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
+from datetime import date
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -108,7 +110,7 @@ def load_family_prefixes(config_path: Path = MODEL_FAMILIES_CONFIG) -> dict[str,
 
 def load_review_admission(
     config_path: Path = MODEL_FAMILIES_CONFIG,
-) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
     payload = _load_config(config_path)
     admission = payload.get("review_admission")
     families = payload.get("families")
@@ -129,23 +131,16 @@ def load_review_admission(
 
     active_families = unique_strings("active_families")
     authors = unique_strings("active_author_models")
-    reviewers = unique_strings("active_reviewer_models")
-    if not active_families <= set(prefixes.values()):
-        raise RuntimeError("active review families must have provider prefixes")
+    retired = unique_strings("retired_reviewer_models")
+    if set(admission) != {"active_families", "active_author_models", "retired_reviewer_models"}:
+        raise RuntimeError("unexpected review admission setting")
+    if active_families != {"claude", "gpt"} or not active_families <= set(prefixes.values()):
+        raise RuntimeError("review families must be Claude and GPT")
     if not authors <= set(families):
         raise RuntimeError("active author models must be registered model IDs")
-    if not reviewers <= authors:
-        raise RuntimeError("active reviewer models must also be active authors")
-    if active_families != {"claude", "gpt"} or len(reviewers) != len(active_families) or (
-        {families[model] for model in reviewers} != active_families
-    ):
-        raise RuntimeError("select exactly one frontier reviewer per Claude and GPT family")
-    previous = unique_strings("previous_reviewer_models")
-    if previous & reviewers or not previous <= families.keys() or any(
-        families[model] not in active_families for model in previous
-    ):
-        raise RuntimeError("previous reviewers must be distinct retired IDs from review families")
-    return active_families, authors, reviewers, previous
+    if any(families.get(model) not in active_families for model in retired):
+        raise RuntimeError("retired reviewer must belong to a review family")
+    return active_families, authors, retired
 
 
 MODEL_PROVIDER_FAMILIES, MODEL_ID_REGISTRY, MODEL_DISPLAY_ALIASES = (
@@ -154,7 +149,7 @@ MODEL_PROVIDER_FAMILIES, MODEL_ID_REGISTRY, MODEL_DISPLAY_ALIASES = (
 MODEL_FAMILY_PREFIXES = load_family_prefixes()
 (
     CURRENT_REVIEW_FAMILIES, CURRENT_AUTHOR_MODEL_IDS,
-    CURRENT_REVIEWER_MODEL_IDS, PREVIOUS_REVIEWER_MODEL_IDS,
+    RETIRED_REVIEWER_IDS,
 ) = load_review_admission()
 # Families that have at least one active author; an unregistered point release
 # of one of them may author. Reviewers are always exact IDs.
@@ -245,33 +240,60 @@ def model_is_current_author(model_id: str) -> bool:
     return model_id == model_id.casefold() and _prefix_family(model_id) in CURRENT_AUTHOR_FAMILIES
 
 
-def frontier_reviewer(member: str) -> str:
-    """Return the trusted exact selection, never an older model or an alias."""
-    family = MEMBER_MODEL_FAMILIES.get(member)
-    for model in CURRENT_REVIEWER_MODEL_IDS:
-        if MODEL_ID_REGISTRY[model] == family:
-            return model
-    raise ValueError(f"no frontier reviewer for {member}")
+REVIEW_CATALOGS = {
+    "claude": "https://platform.claude.com/docs/en/models/overview",
+    "gpt": "https://developers.openai.com/api/docs/models",
+}
 
 
-def model_is_current_reviewer(model_id: str) -> bool:
-    return model_id in CURRENT_REVIEWER_MODEL_IDS
+def reviewer_id_is_eligible(model_id: str) -> bool:
+    """Check an ID's spelling and family. A current approval also needs evidence."""
+    if not model_is_current_author(model_id) or model_id in RETIRED_REVIEWER_IDS:
+        return False
+    if not re.fullmatch(
+        r"(?:gpt-|claude-(?:[a-z]+-)?)[0-9]+(?:\.[0-9]+)*(?:-[a-z0-9]+)*", model_id
+    ):
+        return False
+    if model_id.endswith(("-latest", "-low", "-medium", "-high", "-xhigh", "-thinking")):
+        return False
+    family = model_family(model_id)
+    return family in CURRENT_REVIEW_FAMILIES and model_id.startswith(f"{family}-")
 
 
 def model_is_historical_reviewer(model_id: str) -> bool:
-    """Read already published identities using their original alias rules."""
+    """Retiring an ID must not erase its existing reports or blocking findings."""
     record = _model_record(model_id)
-    return bool(record and record[0] in CURRENT_REVIEWER_MODEL_IDS | PREVIOUS_REVIEWER_MODEL_IDS)
+    return bool(record and record[1] in CURRENT_REVIEW_FAMILIES) or reviewer_id_is_eligible(model_id)
 
 
 def models_are_current_review_pair(author_model: str, reviewer_model: str) -> bool:
-    reviewer = _model_record(reviewer_model)
-    author_family = model_family(author_model)
-    return bool(
-        reviewer
-        and author_family is not None
-        and model_is_current_author(author_model)
-        and model_is_current_reviewer(reviewer_model)
-        and reviewer[1] in CURRENT_REVIEW_FAMILIES
-        and author_family != reviewer[1]
+    return (
+        model_is_current_author(author_model)
+        and reviewer_id_is_eligible(reviewer_model)
+        and models_are_independent(author_model, reviewer_model)
     )
+
+
+def selection_problem(model_id: str, report_day: str, evidence: tuple[str, ...]) -> str | None:
+    """Check the reviewer's attestation against the report, independent of replay time."""
+    rows = [line for line in evidence if line.strip().casefold().startswith("frontier:")]
+    if len(rows) != 1 or not rows[0].startswith("Frontier: "):
+        return "include one Frontier line in Evidence with UTC date, ID, catalog, effort and reason"
+    fields = [v.strip() for v in rows[0].removeprefix("Frontier: ").split("|")]
+    if len(fields) != 5 or not all(v and v.isprintable() for v in fields):
+        return "incomplete Frontier selection evidence"
+    day, selected, source, effort, reason = fields
+    try:
+        if date.fromisoformat(day).isoformat() != report_day or day != report_day:
+            return "Frontier check must match the report UTC date"
+    except ValueError:
+        return "invalid Frontier check date"
+    if selected != model_id or source != REVIEW_CATALOGS.get(model_family(model_id)):
+        return "Frontier selection must match the running reviewer ID and its official catalog"
+    if (
+        not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", effort)
+        or effort in {"unknown", "none", "n-a"}
+        or not any(c.isalpha() for c in reason)
+    ):
+        return "supply the actual effort setting and the reason for this Frontier selection"
+    return None

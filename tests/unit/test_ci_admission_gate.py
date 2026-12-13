@@ -549,3 +549,24 @@ def test_a_report_read_error_cannot_be_treated_as_an_absent_report(tmp_path, mon
     monkeypatch.setattr(gate, "_git", unreadable)
     with pytest.raises(gate.AdmissionError, match="filename too long"):
         gate.evaluate(root, trigger, report)
+
+
+def test_new_frontier_can_approve_but_a_name_alone_cannot(tmp_path):
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    candidate = commit(root, {"pipeline/control.py": "x"}, "candidate")
+    request, trigger = add_request(root, base, candidate)
+    model = "claude-future-99-1"
+    _, approved = add_report(root, request, trigger, reviewer_model=model)
+    result = gate.evaluate(root, base, approved)
+    assert result.admitted, gate.render(result)
+
+    git(root, "checkout", "-qb", "without-selection", trigger)
+    body = report_body(request, trigger, reviewer_model=model)
+    body = "\n".join(line for line in body.splitlines() if not line.startswith("Frontier:"))
+    path, text = event("2026-09-02T10-01-00Z", "claude", "codex", "verification-report", body)
+    bad = commit(root, {path: text}, "missing check")
+    for start in (base, trigger):
+        result = gate.evaluate(root, start, bad)
+        assert not result.admitted and result.invalid_reports
+        assert "Frontier" in gate.render(result)
