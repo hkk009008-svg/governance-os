@@ -25,9 +25,12 @@ counts, the caller's resume cursor, handoff, and own-sent previews),
 skipping unread mail is refused). Fixed semantics live in the tool
 descriptions, not in payloads.
 
-Messages, receipts, and notes live in `pipeline-team/messages.sqlite3` under
-the Git common directory, so linked worktrees share one queue and nothing is
-committed. The store refuses symlinks, replaced inodes, hard links, and
+On POSIX, messages, receipts and notes live in `pipeline-team/messages.sqlite3`
+under the Git common directory. On Windows they live in the current user's
+private LocalAppData folder under `PipelineDesktopTeam`, keyed by the Git
+common directory's canonical path, volume and file ID. Linked worktrees share
+one queue. The Windows adapter verifies the directory and SQLite files against
+their Windows access control lists. The store refuses symlinks, replaced inodes, hard links, and
 group/world-accessible files, which protects against other OS users and
 accidents, not the repository owner. Queued, returned, acknowledged, replied,
 and substantively answered are distinct states; none grants authority.

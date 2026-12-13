@@ -4,5 +4,5 @@
 # configuration.
 
 [mcp_servers.pipeline-team]
-command = "./bin/pipeline"
-args = ["team", "serve", "--member", "codex"]
+command = "git"
+args = ["--exec-path=./pipeline", "pipeline-team", "--member", "codex"]

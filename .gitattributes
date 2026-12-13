@@ -1,0 +1,2 @@
+bin/pipeline text eol=lf
+pipeline/git-pipeline-team text eol=lf

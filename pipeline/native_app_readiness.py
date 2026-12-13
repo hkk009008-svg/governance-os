@@ -51,6 +51,8 @@ def _many(value: Path | tuple[Path, ...]) -> tuple[Path, ...]:
 
 
 def _owned(path: Path, kind, *, private: bool = False):
+    if os.name == "nt":
+        raise ValueError("the AGY permission check requires POSIX ownership")
     info = path.lstat()
     if (
         not kind(info.st_mode)
@@ -62,13 +64,8 @@ def _owned(path: Path, kind, *, private: bool = False):
     return info
 
 
-def _command_is_repo_pipeline(root: Path, command: object) -> bool:
-    if not isinstance(command, str) or not command:
-        return False
-    candidate = Path(command.replace("${CLAUDE_PROJECT_DIR:-.}", str(root)))
-    return (candidate if candidate.is_absolute() else root / candidate).resolve() == (
-        root / "bin/pipeline"
-    ).resolve()
+def portable_team_args(member: str) -> list[str]:
+    return ["--exec-path=./pipeline", "pipeline-team", "--member", member]
 
 
 def _codex(root: Path, text: str) -> tuple[bool, str]:
@@ -82,8 +79,8 @@ def _codex(root: Path, text: str) -> tuple[bool, str]:
         and payload.get("name") == SERVER
         and payload.get("enabled") is True
         and transport.get("type") == "stdio"
-        and _command_is_repo_pipeline(root, transport.get("command"))
-        and transport.get("args") == ["team", "serve", "--member", "codex"]
+        and transport.get("command") == "git"
+        and transport.get("args") == portable_team_args("codex")
         and transport.get("cwd") in (None, ".", str(root))
     )
     detail = "Codex natively discovers enabled pipeline-team as member=codex"
@@ -100,8 +97,8 @@ def _claude(root: Path, text: str) -> tuple[bool, str]:
         and fields.get("Scope") == "Project config (shared via .mcp.json)"
         and fields.get("Status") == "✔ Connected"
         and fields.get("Type") == "stdio"
-        and _command_is_repo_pipeline(root, fields.get("Command"))
-        and fields.get("Args") == "team serve --member claude"
+        and fields.get("Command") == "git"
+        and fields.get("Args") == " ".join(portable_team_args("claude"))
     )
     detail = "Claude natively discovers connected pipeline-team as member=claude"
     return ok, detail if ok else "Claude has not approved and connected the expected pipeline-team"
@@ -162,7 +159,7 @@ def load_agy_plugin_config(root: Path) -> dict:
         try:
             _owned(path, stat.S_ISREG)
         except ValueError as exc:
-            raise ValueError(f"{path.relative_to(root)} must be an owned regular file") from exc
+            raise ValueError(f"{path.relative_to(root)} must be an owned regular file: {exc}") from exc
     manifest = json.loads(paths[0].read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or manifest.get("name") != SERVER:
         raise ValueError("Antigravity plugin manifest name must be pipeline-team")

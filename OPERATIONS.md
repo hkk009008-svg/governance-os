@@ -2,32 +2,18 @@
 
 ## Orient
 
-1. Read the user request and repository instructions.
-2. `bin/pipeline orient --member <label>` prints Git, bindings, transport
-   with every member's focus, your resume cursor and handoff, review state,
-   and the newest artifacts in one digest. `status` shows the same without a
-   member view; `--verbose` adds historical unresolved FAILs; `--json` is
-   machine-readable.
-3. Call `team_status` once and read addressed messages with `team_wait` from
-   its `resume_cursor`. Set your `focus` now and your `handoff` before you
-   stop; both are observational.
-4. Start the scoped work directly.
+Run `bin/pipeline orient --member <label>` for Git, bindings, team activity,
+handoff and reviews. Use `status --json` for automation or `--verbose` for
+older failures. Set your focus in `team_status`, call `team_wait` from
+`resume_cursor`, and leave a handoff before stopping.
 
 ## Verify
 
-```bash
-bin/pipeline check --fast
-bin/pipeline check
-bin/pipeline preflight
-```
-
-`check --fast` validates bindings, review policy, and mailbox health; `check`
-also runs the full suite and requires at least one executed test, ignoring
-inherited `PYTEST_ADDOPTS` and `PYTEST_PLUGINS`. A green check proves only
-the paths it executed.
-`preflight` exits nonzero until every checked binding and handshake passes;
-app bundle and native discovery checks run on macOS by default and anywhere
-with `--desktop`.
+- `bin/pipeline check --fast` checks bindings, review policy and mailbox health.
+- `bin/pipeline check` adds the full suite and requires an executed test.
+  It ignores inherited `PYTEST_ADDOPTS` and `PYTEST_PLUGINS`.
+- `bin/pipeline preflight` checks bindings and handshakes. Native discovery
+  runs on macOS or with `--desktop`.
 
 ## Formal review
 
@@ -59,11 +45,20 @@ whose request is gone is an advisory, not a veto.
 
 ## Troubleshoot
 
-- Missing team tool: reopen the repository in the app and run `preflight`.
-- AGY not connected: refresh the workspace `pipeline-team` plugin and approve
-  the exact `mcp(pipeline-team/*)` permission.
-- Queued but unacknowledged: continue independent work; do not infer assent.
-- Store refusal: restore owner-only, non-symlinked state under the Git common
-  directory's `pipeline-team` entry.
-- Artifact refusal: run `review validate` and fix the reported binding, range,
-  identity, or evidence error.
+On Windows use Git from `Program Files/Git` on PATH and Python 3.13+ on
+PATH or in the primary checkout’s `.venv/Scripts`. From the trusted checkout
+test the adapters, then use your own label if MCP is reconnecting.
+
+```powershell
+python pipeline/cli.py preflight --member codex --member claude
+python -X utf8 pipeline/cli.py team call --member codex team_status
+```
+
+Use `--repo-root` from another project. Pass JSON via `--stdin`.
+Compare store paths and check `reply_to` via `team_wait` to verify delivery.
+
+- Missing tool? Reopen the project. For AGY refresh the plugin and check
+  `mcp(pipeline-team/*)`.
+- Store refused? Check privacy of the database and sidecars at the reported
+  [store location](ARCHITECTURE.md).
+- Artifact refused? Run `review validate` and correct the reported field.

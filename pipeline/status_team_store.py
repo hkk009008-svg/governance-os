@@ -8,17 +8,19 @@ import shutil
 import sqlite3
 import stat
 import tempfile
-import urllib.parse
 from pathlib import Path
 from typing import Optional
 
 import git_runner
+import team_store
 
 
 TEAM_MEMBERS = ("codex", "claude", "agy")
 
 
-def _store_path(repo_root: Path) -> Path:
+def _common_directory(repo_root: Path) -> Path:
+    if os.name == "nt":
+        return team_store._repository_identity(repo_root)[1]
     result = git_runner.run_git(
         repo_root,
         ["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -37,12 +39,20 @@ def _store_path(repo_root: Path) -> Path:
         raise RuntimeError("Git common directory is not owned by the current user")
     if stat.S_IMODE(common_info.st_mode) & 0o022:
         raise RuntimeError("Git common directory is group/world writable")
-    return common / "pipeline-team" / "messages.sqlite3"
+    return common
 
 
 def _secure_existing_store(store: Path) -> Optional[str]:
     """Return an error for unsafe state, ``None`` for a safe existing store."""
 
+    if os.name == "nt":
+        try:
+            team_store._validate_windows_store(store)
+        except FileNotFoundError:
+            return "absent"
+        except (OSError, ValueError) as exc:
+            return str(exc)
+        return None
     try:
         directory_info = store.parent.lstat()
     except FileNotFoundError:
@@ -87,7 +97,7 @@ def _secure_existing_store(store: Path) -> Optional[str]:
 
 def _query(store: Path, *, immutable: bool) -> dict:
     suffix = "mode=ro&immutable=1" if immutable else "mode=ro"
-    uri = f"file:{urllib.parse.quote(str(store), safe='/')}?{suffix}"
+    uri = f"{store.as_uri()}?{suffix}"
     connection = sqlite3.connect(uri, uri=True, timeout=1)
     connection.row_factory = sqlite3.Row
     try:
@@ -218,7 +228,8 @@ def collect_team_transport(repo_root: Path) -> dict:
     """Inspect existing transport state without creating or touching it."""
 
     try:
-        store = _store_path(repo_root)
+        common = _common_directory(repo_root)
+        store = team_store.mailbox_path(common)
     except Exception as exc:
         return {"state": "unavailable", "detail": str(exc)}
     problem = _secure_existing_store(store)
@@ -242,7 +253,7 @@ def collect_team_transport(repo_root: Path) -> dict:
     try:
         result = _query_live_snapshot(store)
         identity = result.pop("identity")
-        if identity is None or Path(identity).resolve() != store.parent.parent:
+        if identity is None or Path(identity).resolve() != common:
             raise ValueError("team store repository identity is missing or mismatched")
     except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
         return {

@@ -15,8 +15,8 @@ def _outputs() -> dict[str, str]:
             "enabled": True,
             "transport": {
                 "type": "stdio",
-                "command": "./bin/pipeline",
-                "args": ["team", "serve", "--member", "codex"],
+                "command": "git",
+                "args": ["--exec-path=./pipeline", "pipeline-team", "--member", "codex"],
                 "cwd": None,
             },
         }),
@@ -25,8 +25,8 @@ def _outputs() -> dict[str, str]:
             "  Scope: Project config (shared via .mcp.json)\n"
             "  Status: ✔ Connected\n"
             "  Type: stdio\n"
-            "  Command: ${CLAUDE_PROJECT_DIR:-.}/bin/pipeline\n"
-            "  Args: team serve --member claude\n"
+            "  Command: git\n"
+            "  Args: --exec-path=./pipeline pipeline-team --member claude\n"
         ),
     }
 

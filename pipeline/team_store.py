@@ -1,6 +1,7 @@
 """Repository-scoped SQLite primitives for the desktop team transport."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -10,6 +11,9 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+if os.name == "nt":
+    import team_windows
 
 
 MEMBERS = ("codex", "claude", "agy")
@@ -50,13 +54,14 @@ def _repository_identity(repo_root: Path) -> tuple[Path, Path]:
         key: value for key, value in os.environ.items() if not key.startswith("GIT_")
     }
     command = [
-        "/usr/bin/git", "--no-replace-objects", "-C", str(root), "rev-parse",
+        team_windows.repository_git() if os.name == "nt" else "/usr/bin/git",
+        "--no-replace-objects", "-C", str(root), "rev-parse",
         "--show-toplevel", "--path-format=absolute", "--git-common-dir",
     ]
     completed = subprocess.run(
         command,
         env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-        timeout=10, check=False,
+        encoding="utf-8", timeout=10, check=False,
     )
     lines = completed.stdout.splitlines()
     if completed.returncode != 0 or len(lines) != 2:
@@ -64,6 +69,9 @@ def _repository_identity(repo_root: Path) -> tuple[Path, Path]:
     top, common = Path(lines[0]).resolve(), Path(lines[1]).resolve()
     if top != root or not common.is_dir():
         raise TeamError("repo-root must be the exact Git worktree root")
+    if os.name == "nt":
+        team_windows.validate_repository_owner(common)
+        return top, common
     common_info = common.lstat()
     if common_info.st_uid != os.geteuid():
         raise TeamError("Git common directory must be owned by the current user")
@@ -72,8 +80,38 @@ def _repository_identity(repo_root: Path) -> tuple[Path, Path]:
     return top, common
 
 
+def mailbox_path(common_dir: Path) -> Path:
+    """Locate the shared worktree mailbox without initializing it."""
+    if os.name == "nt":
+        # Recreating a repository at yesterday's path must get a fresh inbox.
+        info = common_dir.stat()
+        if not info.st_ino:
+            raise TeamError("Git common directory has no stable Windows file ID")
+        identity = f"{os.path.normcase(str(common_dir))}\0{info.st_dev}\0{info.st_ino}"
+        key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        return team_windows.user_store_root(create=False) / key / "messages.sqlite3"
+    return common_dir / "pipeline-team" / "messages.sqlite3"
+
+
 def _secure_store(common_dir: Path) -> Path:
-    directory = common_dir / "pipeline-team"
+    store = mailbox_path(common_dir)
+    directory = store.parent
+    if os.name == "nt":
+        team_windows.user_store_root()
+        team_windows.secure_directory(directory)
+    else:
+        _secure_posix_directory(directory)
+    try:
+        descriptor = os.open(store, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(descriptor)
+    _validate_store_path(common_dir, store)
+    return store
+
+
+def _secure_posix_directory(directory: Path) -> None:
     try:
         info = directory.lstat()
     except FileNotFoundError:
@@ -88,19 +126,47 @@ def _secure_store(common_dir: Path) -> Path:
         raise TeamError("team store directory must be owned by the current user")
     if stat.S_IMODE(info.st_mode) & 0o077:
         raise TeamError("team store directory must not be group/world accessible")
-    store = directory / "messages.sqlite3"
-    try:
-        info = store.lstat()
-    except FileNotFoundError:
+
+
+def _validate_windows_store(store: Path) -> tuple[int, int]:
+    """Check the private directory and every file SQLite may open."""
+    directory = store.parent
+    team_windows.validate_private(directory)
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise TeamError("team store directory must be a real directory")
+    info = store.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise TeamError("team store must be one regular file with one filesystem name")
+    team_windows.validate_private(store)
+    for suffix in ("-wal", "-shm", "-journal"):
+        _validate_windows_sidecar(Path(f"{store}{suffix}"), suffix[1:])
+    return info.st_dev, info.st_ino
+
+
+def _validate_windows_sidecar(path: Path, kind: str) -> None:
+    """Require a private single-link file or observe SQLite removing the name."""
+    for delay in (0, 0.001, 0.003, 0.010):
+        if delay:
+            time.sleep(delay)
         try:
-            descriptor = os.open(store, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            os.close(descriptor)
-        info = store.lstat()
-    _validate_store_path(common_dir, store)
-    return store
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink not in (0, 1):
+                raise TeamError(f"team store {kind} sidecar must be one regular file with one filesystem name")
+            if info.st_nlink == 1:
+                team_windows.validate_private(path)
+                return
+            # A Windows directory lookup can leave nlink unknown after a sharing error.
+            failure = TeamError(f"team store {kind} sidecar link count could not be verified")
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            failure = error
+    # An ACL read can fail with ERROR_NOT_FOUND during the final unlink.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise failure
 
 
 def _validate_store_path(common_dir: Path, store: Path) -> tuple[int, int]:
@@ -111,6 +177,10 @@ def _validate_store_path(common_dir: Path, store: Path) -> tuple[int, int]:
     account that owns both the repository and this process.
     """
 
+    if os.name == "nt":
+        if store != mailbox_path(common_dir):
+            raise TeamError("team store does not match its repository directory")
+        return _validate_windows_store(store)
     directory = store.parent
     info = directory.lstat()
     if directory.parent.resolve() != common_dir or (
@@ -245,7 +315,7 @@ class Store:
                     connection.execute(
                         f"ALTER TABLE members ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
                     )
-            identity = str(self.common_dir)
+            identity = os.path.normcase(str(self.common_dir))
             connection.execute(
                 "INSERT OR IGNORE INTO metadata(key,value) "
                 "VALUES('git_common_dir',?)",

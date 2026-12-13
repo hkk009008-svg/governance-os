@@ -3,7 +3,6 @@
 import os
 import shutil
 import sqlite3
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,39 +11,18 @@ import pytest
 import status
 import status_team_store
 import team
-
-
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-
-
-def _init_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.email", "status-test@example.com")
-    _git(repo, "config", "user.name", "Status Test")
-    (repo / "tracked.txt").write_text("tracked\n", encoding="utf-8")
-    _git(repo, "add", "tracked.txt")
-    _git(repo, "commit", "-m", "test: initial state")
-    return repo
+import team_store
+from team_test_support import (
+    make_symlink, posix_permissions, private_store_directory,
+    repo_factory as repo_factory, team_repo as repo,
+)
 
 
 def _store(repo: Path) -> Path:
-    common = Path(
-        _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    )
-    return common / "pipeline-team" / "messages.sqlite3"
+    return team_store.mailbox_path((repo / ".git").resolve())
 
 
-def test_status_does_not_create_an_absent_store(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path)
+def test_status_does_not_create_an_absent_store(repo: Path) -> None:
     store = _store(repo)
     assert not store.parent.exists()
 
@@ -55,10 +33,10 @@ def test_status_does_not_create_an_absent_store(tmp_path: Path) -> None:
     assert not store.parent.exists()
 
 
+@posix_permissions
 def test_status_refuses_group_or_world_writable_git_common_directory(
-    tmp_path: Path,
+    repo: Path,
 ) -> None:
-    repo = _init_repo(tmp_path)
     common = repo / ".git"
     common.chmod(common.stat().st_mode | 0o020)
 
@@ -68,8 +46,7 @@ def test_status_refuses_group_or_world_writable_git_common_directory(
     assert "Git common directory is group/world writable" in observed["detail"]
 
 
-def test_observation_does_not_touch_members_or_database(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path)
+def test_observation_does_not_touch_members_or_database(repo: Path) -> None:
     codex = team.Team(repo, "codex")
     claude = team.Team(repo, "claude")
     queued = codex.send(
@@ -122,8 +99,7 @@ def test_observation_does_not_touch_members_or_database(tmp_path: Path) -> None:
     assert after_reply["resume"]["codex"] == {"next_unread_id": 2, "resume_cursor": 1}
 
 
-def test_observation_reports_notes_and_tolerates_stores_without_them(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path)
+def test_observation_reports_notes_and_tolerates_stores_without_them(repo: Path) -> None:
     claude = team.Team(repo, "claude")
     claude.status(focus="mapping the gate", handoff="NEXT: probe")
 
@@ -154,8 +130,7 @@ def test_observation_reports_notes_and_tolerates_stores_without_them(tmp_path: P
     assert downgraded["members"]["claude"]["handoff"] == ""
 
 
-def test_live_wal_is_read_without_touching_shared_files(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path)
+def test_live_wal_is_read_without_touching_shared_files(repo: Path) -> None:
     team.Team(repo, "codex")
     store = _store(repo)
     writer = sqlite3.connect(store)
@@ -181,9 +156,8 @@ def test_live_wal_is_read_without_touching_shared_files(tmp_path: Path) -> None:
 
 
 def test_checkpoint_between_main_and_wal_copy_retries_consistently(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo = _init_repo(tmp_path)
     team.Team(repo, "codex")
     store = _store(repo)
     writer = sqlite3.connect(store)
@@ -233,10 +207,9 @@ def test_checkpoint_between_main_and_wal_copy_retries_consistently(
         writer.close()
 
 
-def test_malformed_store_is_unavailable_not_absent(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path)
+def test_malformed_store_is_unavailable_not_absent(repo: Path) -> None:
     store = _store(repo)
-    store.parent.mkdir(mode=0o700)
+    private_store_directory(store.parent)
     store.write_text("not sqlite", encoding="utf-8")
     store.chmod(0o600)
 
@@ -246,8 +219,7 @@ def test_malformed_store_is_unavailable_not_absent(tmp_path: Path) -> None:
     assert "unreadable" in observed["detail"]
 
 
-def test_status_refuses_a_hard_linked_database(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path)
+def test_status_refuses_a_hard_linked_database(repo: Path, tmp_path: Path) -> None:
     team.Team(repo, "codex")
     store = _store(repo)
     os.link(store, tmp_path / "second-name.sqlite3")
@@ -258,10 +230,10 @@ def test_status_refuses_a_hard_linked_database(tmp_path: Path) -> None:
     assert "one filesystem name" in observed["detail"]
 
 
+@posix_permissions
 def test_status_refuses_git_common_directory_owned_by_another_user(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _init_repo(tmp_path)
     team.Team(repo, "codex")
     different_uid = os.geteuid() + 1
     monkeypatch.setattr(
@@ -278,11 +250,12 @@ def test_status_refuses_git_common_directory_owned_by_another_user(
 
 
 @pytest.mark.parametrize("suffix", ("-wal", "-shm"))
-@pytest.mark.parametrize("violation", ("group-readable", "hard-linked"))
+@pytest.mark.parametrize(
+    "violation", (pytest.param("group-readable", marks=posix_permissions), "hard-linked")
+)
 def test_status_refuses_unsafe_sqlite_sidecars(
-    tmp_path: Path, suffix: str, violation: str
+    repo: Path, tmp_path: Path, suffix: str, violation: str
 ) -> None:
-    repo = _init_repo(tmp_path)
     team.Team(repo, "codex")
     sidecar = Path(f"{_store(repo)}{suffix}")
     sidecar.write_bytes(b"")
@@ -305,26 +278,25 @@ def test_status_refuses_unsafe_sqlite_sidecars(
 
 @pytest.mark.parametrize("suffix", ("-wal", "-shm"))
 def test_status_refuses_symlinked_sqlite_sidecars(
-    tmp_path: Path, suffix: str,
+    repo: Path, tmp_path: Path, suffix: str,
 ) -> None:
-    repo = _init_repo(tmp_path)
     team.Team(repo, "codex")
     sidecar = Path(f"{_store(repo)}{suffix}")
     target = tmp_path / f"target{suffix}"
     target.write_bytes(b"")
-    sidecar.symlink_to(target)
+    make_symlink(sidecar, target)
 
     observed = status.collect_team_transport(repo)
 
     assert observed["state"] == "unavailable"
-    assert "not one regular file" in observed["detail"]
+    assert "one regular file" in observed["detail"] or "reparse" in observed["detail"]
 
 
+@posix_permissions
 @pytest.mark.parametrize("suffix", ("-wal", "-shm"))
 def test_status_refuses_sqlite_sidecars_owned_by_another_user(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
+    repo: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
 ) -> None:
-    repo = _init_repo(tmp_path)
     team.Team(repo, "codex")
     store = _store(repo)
     sidecar = Path(f"{store}{suffix}")
@@ -351,8 +323,7 @@ def test_status_refuses_sqlite_sidecars_owned_by_another_user(
     )
 
 
-def test_status_refuses_a_store_bound_to_another_repository(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path)
+def test_status_refuses_a_store_bound_to_another_repository(repo: Path, tmp_path: Path) -> None:
     team.Team(repo, "codex")
     store = _store(repo)
     connection = sqlite3.connect(store)

@@ -1,0 +1,252 @@
+"""Native Windows filesystem checks for the private desktop-team mailbox."""
+from __future__ import annotations
+
+import ctypes
+import os
+import stat
+import sys
+from ctypes import wintypes
+from functools import cache
+from pathlib import Path
+from uuid import UUID
+
+
+_SYSTEM = "S-1-5-18"
+_ADMINS = "S-1-5-32-544"
+_OWNER_RIGHTS = "S-1-3-4"
+_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+_LOCAL_APP_DATA = "F1B32785-6FBA-4FCF-9D55-7B8E7F157091"
+_PROGRAM_FILES = "905E63B6-C1BF-494E-B29C-65B732D3D21A"
+_P = ctypes.c_void_p
+_PP = ctypes.POINTER(_P)
+_DWORD = wintypes.DWORD
+# Generic write/all, ownership/ACL/deletion and file/directory modification rights.
+_WRITE_RIGHTS = 0x50000000 | 0x000D0000 | 0x00000156
+
+
+@cache
+def _api(library, name, result, *arguments):
+    function = getattr(ctypes.WinDLL(library, use_last_error=True), name)
+    function.argtypes = arguments
+    function.restype = result
+    return function
+
+
+def _require(success):
+    if not success:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _free_local(pointer):
+    _api("kernel32", "LocalFree", _P, _P)(pointer)
+
+
+def _sid_string(sid) -> str:
+    text = _P()
+    _require(_api("advapi32", "ConvertSidToStringSidW", wintypes.BOOL, _P, _PP)(
+        sid, ctypes.byref(text)
+    ))
+    try:
+        return ctypes.wstring_at(text)
+    finally:
+        _free_local(text)
+
+
+@cache
+def _current_user() -> tuple[str, bool]:
+    token = _P()
+    process = _api("kernel32", "GetCurrentProcess", _P)()
+    _require(_api("advapi32", "OpenProcessToken", wintypes.BOOL, _P, _DWORD, _PP)(
+        process, 0x0008, ctypes.byref(token)  # TOKEN_QUERY
+    ))
+    get_info = _api("advapi32", "GetTokenInformation", wintypes.BOOL,
+                    _P, ctypes.c_int, _P, _DWORD, ctypes.POINTER(_DWORD))
+    try:
+        size = _DWORD()
+        get_info(token, 1, None, 0, ctypes.byref(size))  # TokenUser
+        if ctypes.get_last_error() != 122:  # ERROR_INSUFFICIENT_BUFFER
+            raise ctypes.WinError(ctypes.get_last_error())
+        user = ctypes.create_string_buffer(size.value)
+        _require(get_info(token, 1, user, size, ctypes.byref(size)))
+        sid = _sid_string(_P.from_buffer(user))
+        elevated = _DWORD()
+        _require(get_info(token, 20, ctypes.byref(elevated), ctypes.sizeof(elevated),
+                          ctypes.byref(size)))  # TokenElevation
+        return sid, bool(elevated.value)
+    finally:
+        _api("kernel32", "CloseHandle", wintypes.BOOL, _P)(token)
+
+
+def _known_folder(folder_id: str) -> Path:
+    guid = ctypes.create_string_buffer(UUID(folder_id).bytes_le, 16)
+    text = _P()
+    result = _api("shell32", "SHGetKnownFolderPath", wintypes.LONG,
+                  _P, _DWORD, _P, _PP)(guid, 0, None, ctypes.byref(text))
+    try:
+        if result:
+            raise OSError(f"Windows known folder unavailable (HRESULT {result:#x})")
+        folder = Path(ctypes.wstring_at(text))
+        if not folder.is_absolute() or folder.drive.startswith("\\\\"):
+            raise ValueError("team transport requires a local Windows known folder")
+        if _api("kernel32", "GetDriveTypeW", wintypes.UINT, wintypes.LPCWSTR)(folder.anchor) != 3:
+            raise ValueError("team transport known folder must be on a local fixed drive")
+        for part in (*reversed(folder.parents), folder):
+            if part.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError("team transport known folder contains a reparse point")
+        # Verify the existing parent chain cannot be replaced by another user.
+        # Normal drive roots let users create sibling directories (FILE_ADD_SUBDIRECTORY).
+        # User data folders can also have package or capability grants. Windows
+        # checks the user's rights as well as the AppContainer's rights.
+        trusted = {_SYSTEM, _ADMINS, _INSTALLER, _current_user()[0]}
+        for part in folder.parents:
+            _assert_system_path(part, trusted, _WRITE_RIGHTS & ~0x0004,
+                                app_containers=folder_id == _LOCAL_APP_DATA)
+        return folder
+    finally:
+        _api("ole32", "CoTaskMemFree", None, _P)(text)
+
+
+def _security(path: Path, *, owner_only: bool = False) -> tuple[str, list[tuple[int, int, str]]]:
+    """Read the owner and all possible grants. Fail closed on unknown ACE forms."""
+    owner, dacl, descriptor = _P(), _P(), _P()
+    status = _api("advapi32", "GetNamedSecurityInfoW", _DWORD, wintypes.LPCWSTR,
+                  ctypes.c_int, _DWORD, _PP, _PP, _PP, _PP, _PP)(
+        str(path), 1, 0x1 if owner_only else 0x5, ctypes.byref(owner), None,
+        None if owner_only else ctypes.byref(dacl), None, ctypes.byref(descriptor),
+    )  # SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+    if status:
+        raise ctypes.WinError(status)
+    try:
+        if not owner:
+            raise ValueError("team transport requires a Windows owner")
+        if owner_only:
+            return _sid_string(owner), []
+        if not dacl:
+            raise ValueError("team transport requires an owner and a non-null DACL")
+        count = ctypes.c_ushort.from_address(dacl.value + 4).value  # ACL.AceCount
+        get_ace = _api("advapi32", "GetAce", wintypes.BOOL, _P, _DWORD, _PP)
+        grants = []
+        for index in range(count):
+            address = _P()
+            _require(get_ace(dacl, index, ctypes.byref(address)))
+            kind, flags = ctypes.string_at(address, 2)  # ACE_HEADER
+            if kind == 1:  # ACCESS_DENIED_ACE never grants additional access
+                continue
+            if kind != 0:  # Only the normal ACCESS_ALLOWED_ACE is supported.
+                raise ValueError("team transport cannot validate this Windows ACL entry")
+            mask = _DWORD.from_address(address.value + 4).value
+            grants.append((flags, mask, _sid_string(address.value + 8)))
+        return _sid_string(owner), grants
+    finally:
+        _free_local(descriptor)
+
+
+def _assert_user_owner(owner: str) -> str:
+    user, elevated = _current_user()
+    if owner != user and not (owner == _ADMINS and elevated):
+        raise ValueError("team transport path must be owned by the current Windows user")
+    return user
+
+
+def _app_container(sid: str) -> bool:
+    """A package (S-1-15-2) or capability (S-1-15-3) SID. It names no Windows user.
+
+    Windows evaluates such an entry only for a lowbox token, and gives that token no more
+    than its own user is granted. So the entry cannot give another user access.
+    """
+    return sid.startswith(("S-1-15-2-", "S-1-15-3-"))
+
+
+def _assert_system_path(
+    path: Path, trusted: set[str], forbidden: int, *, app_containers: bool = False
+) -> None:
+    owner, grants = _security(path)
+    if owner not in trusted or any(
+        not (flags & 0x08) and mask & forbidden and sid not in (trusted | {_OWNER_RIGHTS})
+        and not (app_containers and _app_container(sid))
+        for flags, mask, sid in grants
+    ):
+        raise ValueError("Windows system path is writable by another principal")
+
+
+def validate_private(path: Path, *, known_folder: bool = False) -> None:
+    """Require a regular, non-reparse object private to this user and OS administrators.
+
+    ``known_folder`` is for the user's own LocalAppData only: an app-container entry there
+    is not another principal. The mailbox under it gets its own DACL and stays strict.
+    """
+    path = Path(path)
+    info = path.lstat()
+    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("private team storage must not be a reparse point")
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+        raise ValueError("private team storage requires a regular file or directory")
+    owner, grants = _security(path)
+    # Python's 0o700 DACL uses OWNER RIGHTS, which denotes the owner verified here.
+    trusted = {_assert_user_owner(owner), _ADMINS, _SYSTEM, _OWNER_RIGHTS}
+    # Include inherit-only grants: SQLite's new WAL/SHM files inherit these.
+    if any(
+        mask and sid not in trusted and not (known_folder and _app_container(sid))
+        for _, mask, sid in grants
+    ):
+        raise ValueError("private team storage grants access to another Windows principal")
+    if stat.S_ISDIR(info.st_mode) and not any(
+        flags & 0x03 == 0x03 and not (flags & 0x04) and mask for flags, mask, _ in grants
+    ):
+        raise ValueError("private team directory must pass its Windows ACL to child files and directories")
+
+
+def validate_repository_owner(common_dir: Path) -> None:
+    """Require this user's Git directory. Its contents are separate from the mailbox."""
+    path = Path(common_dir)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("team repository common directory must be a real directory")
+    owner, _ = _security(path, owner_only=True)
+    _assert_user_owner(owner)
+
+
+def secure_directory(path: Path) -> None:
+    """Create with a private inheritable DACL, or validate an existing directory."""
+    path = Path(path)
+    if sys.version_info < (3, 13):
+        raise ValueError("private Windows team storage requires Python 3.13 or newer")
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    validate_private(path)
+    if not stat.S_ISDIR(path.lstat().st_mode):
+        raise ValueError("private team storage path must be a directory")
+
+
+def user_store_root(*, create: bool = True) -> Path:
+    """Return the current user's private transport root; optionally create it."""
+    local = _known_folder(_LOCAL_APP_DATA)
+    validate_private(local, known_folder=True)
+    root = local / "PipelineDesktopTeam"
+    if create:
+        secure_directory(root)
+    else:
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            return root
+        validate_private(root)
+        if not root.is_dir():
+            raise ValueError("private team storage path must be a directory")
+    return root
+
+
+def repository_git() -> str:
+    """The system Git for Windows installation, independent of PATH and the checkout."""
+    base = _known_folder(_PROGRAM_FILES)
+    executable = base / "Git" / "cmd" / "git.exe"
+    privileged = {_ADMINS, _SYSTEM, _INSTALLER}
+    for part in (base, base / "Git", executable.parent, executable):
+        info = part.lstat()
+        expect_kind = stat.S_ISREG if part == executable else stat.S_ISDIR
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or not expect_kind(info.st_mode):
+            raise ValueError("team transport requires a real system Git for Windows installation")
+        _assert_system_path(part, privileged, _WRITE_RIGHTS)
+    return str(executable)
