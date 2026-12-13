@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import os
 import re
 import stat
@@ -65,6 +64,10 @@ def _git(root: Path, *arguments: str, input_bytes: bytes | None = None) -> bytes
 
 @contextlib.contextmanager
 def writer_fence(repo_root: Path | str) -> Iterator[None]:
+    # Read-only admission uses the envelope parser on Windows too. Require
+    # POSIX locking only when actually entering the writer.
+    import fcntl
+
     root = Path(repo_root).resolve(strict=True)
     common = Path(
         _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")

@@ -47,7 +47,7 @@ directly after the head, refusing at any other HEAD. The non-author reviewer
 checks out the request commit, reproduces the evidence, inspects the diff,
 and runs `review accept` with the verdict, findings, and evidence; it
 publishes and commits the bound `verification-report` directly after the
-request. Use the actual running model. Revisions after review need their own
+request. [Verify the frontier choice](.agents/skills/formal-review/SKILL.md) for each review. Revisions after review need their own
 pair. `review land-check` confirms the chain admits and can land byte-clean;
 land it as a fast-forward or merge commit, never a squash. `review request`,
 `review validate`, and `mail send` remain the underlying steps.

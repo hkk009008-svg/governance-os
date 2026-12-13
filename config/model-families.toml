@@ -24,6 +24,8 @@ schema_version = 1
 # Any listed desktop model may author; only listed Claude/GPT models may review.
 active_families = ["claude", "gpt"]
 active_author_models = [
+    "claude-fable-5-2",
+    "gpt-6.3-astra",
     "claude-opus-5",
     "claude-fable-5",
     "claude-fable-5-1",
@@ -41,7 +43,13 @@ active_author_models = [
     "gemini-3.8-flash-high",
     "gpt-oss-120b-medium",
 ]
-active_reviewer_models = [
+# One catalog-checked frontier ID per family for new reviews (2026-12-13).
+# Recheck for each review. Rotate here under the previously trusted policy.
+# https://developers.openai.com/api/docs/models
+# https://platform.claude.com/docs/en/models/overview
+active_reviewer_models = ["claude-fable-5-2", "gpt-6.3-astra"]
+# Preserve historical verdicts across rotation without allowing fallback.
+previous_reviewer_models = [
     "claude-opus-5",
     "claude-fable-5",
     "claude-fable-5-1",
@@ -72,6 +80,8 @@ active_reviewer_models = [
 "grok-" = "grok"
 
 [families]
+"claude-fable-5-2" = "claude"
+"gpt-6.3-astra" = "gpt"
 "claude-fable-5" = "claude"
 "claude-fable-5-1" = "claude"
 "claude-opus-5" = "claude"

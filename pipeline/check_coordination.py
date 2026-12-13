@@ -184,7 +184,7 @@ def inspect_verify_review_state(
             _immutable_bytes(root, path, commit)
             report = compact_pair_loop.parse_verification_report(root, path)
             violations = compact_pair_loop.validate_published_report(
-                root, report, commit
+                root, report, commit, current_admission=False
             )
             if violations:
                 raise compact_pair_loop.CompactPairError("; ".join(violations))

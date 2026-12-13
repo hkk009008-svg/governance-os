@@ -42,12 +42,14 @@ def test_review_admission_distinguishes_author_and_reviewer() -> None:
         "gemini-3.1-pro-high",
     ):
         assert not model.model_is_current_author(retired)
-    assert model.model_is_current_reviewer("claude-opus-5")
-    assert model.model_is_current_reviewer("gpt-5.6-sol")
+    assert not model.model_is_current_reviewer("claude-opus-5")
+    assert not model.model_is_current_reviewer("gpt-5.6-sol")
 
 
 def test_high_risk_pair_requires_current_different_families() -> None:
-    assert model.models_are_current_review_pair("gpt-5.6-sol", "claude-opus-5")
+    assert model.models_are_current_review_pair("gpt-5.6-sol", model.frontier_reviewer("claude"))
+    assert model.models_are_current_review_pair("claude-opus-5-5", model.frontier_reviewer("codex"))
+    assert not model.models_are_current_review_pair("gpt-5.6-sol", model.frontier_reviewer("codex"))
     assert not model.models_are_current_review_pair("gpt-5.6-sol", "gpt-5.6-terra")
     assert not model.models_are_current_review_pair(
         "gpt-5.6-sol", "gemini-3.8-flash-high"
@@ -72,14 +74,14 @@ def test_configuration_loader_fails_closed(tmp_path: Path) -> None:
 
 
 def test_unregistered_point_release_may_author_but_never_review() -> None:
-    assert "claude-fable-5-2" not in model.MODEL_ID_REGISTRY
-    assert model.model_family("claude-fable-5-2") == "claude"
-    assert model.model_family_matches_member("claude-fable-5-2", "claude")
-    assert model.model_is_current_author("claude-fable-5-2")
-    assert not model.model_is_current_reviewer("claude-fable-5-2")
-    assert model.models_are_current_review_pair("claude-fable-5-2", "gpt-5.6-sol")
-    assert not model.models_are_current_review_pair("claude-fable-5-2", "claude-opus-5")
-    assert not model.models_are_current_review_pair("gpt-5.6-sol", "claude-fable-5-2")
+    assert "claude-unlisted-test" not in model.MODEL_ID_REGISTRY
+    assert model.model_family("claude-unlisted-test") == "claude"
+    assert model.model_family_matches_member("claude-unlisted-test", "claude")
+    assert model.model_is_current_author("claude-unlisted-test")
+    assert not model.model_is_current_reviewer("claude-unlisted-test")
+    assert model.models_are_current_review_pair("claude-unlisted-test", model.frontier_reviewer("codex"))
+    assert not model.models_are_current_review_pair("claude-unlisted-test", model.frontier_reviewer("claude"))
+    assert not model.models_are_current_review_pair(model.frontier_reviewer("codex"), "claude-unlisted-test")
     assert model.model_is_current_author("gemini-9-pro-high")
     assert model.model_is_current_author("codex-openai-gpt-7-nova")
 
@@ -105,3 +107,30 @@ def test_family_prefix_table_fails_closed(tmp_path: Path) -> None:
         bad.write_text(body, encoding="utf-8")
         with pytest.raises(RuntimeError, match="family_prefixes"):
             model.load_family_prefixes(bad)
+
+
+def test_frontier_reviewers_are_exact_and_independent() -> None:
+    assert len(model.CURRENT_REVIEWER_MODEL_IDS) == 2
+    for member in ("codex", "claude"):
+        chosen = model.frontier_reviewer(member)
+        assert model.model_is_current_reviewer(chosen)
+        assert model.model_family_matches_member(chosen, member)
+        assert not model.model_is_current_reviewer(chosen.upper())
+        assert not model.model_is_current_reviewer("codex-" + chosen)
+        assert not model.models_are_current_review_pair(chosen, chosen)
+    for stale in ("opus", "gpt-6.2-astra", "gpt-5.6-sol", "claude-fable-5-1", "gpt-unlisted-test"):
+        assert not model.model_is_current_reviewer(stale)
+        assert not model.models_are_current_review_pair("gemini-3.8-flash-high", stale)
+    with pytest.raises(ValueError, match="reviewer"):
+        model.frontier_reviewer("agy")
+
+
+def test_ambiguous_frontier_or_missing_family_refused(tmp_path: Path) -> None:
+    original = model.MODEL_FAMILIES_CONFIG.read_text(encoding="utf-8")
+    current = ", ".join(f'"{item}"' for item in sorted(model.CURRENT_REVIEWER_MODEL_IDS))
+    for bad in ('"claude-opus-5", ' + current, f'"{model.frontier_reviewer("codex")}"'):
+        config = tmp_path / "invalid.toml"
+        before, after = original.split("active_reviewer_models = [")
+        config.write_text(before + "active_reviewer_models = [" + bad + "]" + after.split("]", 1)[1], encoding="utf-8")
+        with pytest.raises(RuntimeError, match="one|exactly"):
+            model.load_review_admission(config)

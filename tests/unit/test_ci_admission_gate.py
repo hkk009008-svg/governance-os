@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
+
 import pytest
 
 import ci_admission_gate as gate
@@ -12,6 +15,13 @@ from formal_review_support import (
     init_repo,
     report_body,
 )
+
+
+def _blob(root: Path, content: str) -> str:
+    return subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"], cwd=root,
+        input=content.encode("utf-8"), capture_output=True, check=True,
+    ).stdout.decode("ascii").strip()
 
 
 def test_range_without_authority_surface_is_admitted(tmp_path) -> None:
@@ -91,8 +101,10 @@ def test_formal_artifact_mutations_block_even_mailbox_only_ranges(
     else:
         git(root, "rm", "--", report)
         if mutation == "symlink":
-            (root / report).symlink_to("../../../../notes.txt")
-            git(root, "add", "--", report)
+            # Review the same Git symlink entry even on Windows hosts without
+            # the privilege to create a link in the working tree.
+            target = _blob(root, "../../../../notes.txt")
+            git(root, "update-index", "--add", "--cacheinfo", f"120000,{target},{report}")
         git(root, "commit", "-qm", "retire")
         head = git(root, "rev-parse", "HEAD")
         if mutation == "restore":
@@ -421,3 +433,32 @@ def test_clean_merge_does_not_inherit_from_unreviewed_first_parent(tmp_path) -> 
 
     assert not outcome.admitted
     assert merge in outcome.uncovered
+
+
+@pytest.mark.parametrize("verdict", ["GO", "NITS"])
+def test_old_reviewer_cannot_grant_fresh_coverage(tmp_path, verdict):
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "control"}, "candidate")
+    request, published = add_request(root, base, head)
+    _, report = add_report(root, request, published, verdict=verdict, reviewer_model="claude-opus-5")
+    for start in (base, published):  # both the complete PR and a report-only range
+        result = gate.evaluate(root, start, report)
+        assert not result.admitted
+        assert "frontier ID" in gate.render(result)
+
+
+def test_old_fail_survives_rotation_and_current_reviewer_can_remediate(tmp_path):
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    candidate = commit(root, {"pipeline/control.py": "control"}, "candidate")
+    request, published = add_request(root, base, candidate)
+    failed, first = add_report(root, request, published, verdict="FAIL", reviewer_model="claude-opus-5")
+    result = gate.evaluate(root, base, first)
+    assert result.blocking_failures and not result.admitted
+    assert not gate.evaluate(root, published, first).admitted
+    fixed = commit(root, {"pipeline/control.py": "updated"}, "fix")
+    request, published = add_request(root, candidate, fixed, stamp="2026-09-02T10-02-00Z")
+    _, final = add_report(root, request, published, stamp="2026-09-02T10-03-00Z",
+                          supersedes=f"{failed}@{first}")
+    assert gate.evaluate(root, base, final).admitted

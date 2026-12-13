@@ -40,4 +40,5 @@ def test_family_prefixes_cover_the_registered_families_only() -> None:
     }
     assert set(model.MODEL_FAMILY_PREFIXES.values()) == set(model.MODEL_PROVIDER_FAMILIES.values())
     assert model.CURRENT_AUTHOR_FAMILIES == {"claude", "gpt", "gemini"}
-    assert model.model_is_current_reviewer("claude-fable-5-1")
+    assert model.model_is_historical_reviewer("claude-fable-5-1")
+    assert not model.model_is_current_reviewer("claude-fable-5-1")

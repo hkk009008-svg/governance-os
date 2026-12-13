@@ -52,12 +52,13 @@ def test_agy_models_may_author_but_not_issue_the_accepting_review() -> None:
         "gpt-5.6-luna", "gemini-3.8-flash-high"
     )
     assert protocol_model.models_are_current_review_pair(
-        "gemini-3.8-flash-high", "claude-opus-4-7"
+        "gemini-3.8-flash-high", protocol_model.frontier_reviewer("claude")
     )
 
 
 def test_formal_review_pair_remains_claude_and_gpt_only() -> None:
     assert protocol_model.CURRENT_REVIEW_FAMILIES == frozenset({"claude", "gpt"})
+    assert not protocol_model.models_are_current_review_pair("gpt-5.6-luna", "opus[1m]")
     assert protocol_model.models_are_current_review_pair(
-        "gpt-5.6-luna", "opus[1m]"
+        "gpt-5.6-luna", protocol_model.frontier_reviewer("claude")
     )

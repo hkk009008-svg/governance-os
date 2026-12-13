@@ -18,6 +18,7 @@ from pathlib import Path
 
 import ci_admission_gate
 import compact_pair_loop
+from codex_protocol_model import frontier_reviewer
 import git_runner
 import mailbox_writer
 
@@ -284,7 +285,12 @@ def accept_main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--repo-root", type=Path, default=ROOT)
     parser.add_argument("--reviewer", required=True)
-    parser.add_argument("--reviewer-model", required=True)
+    parser.add_argument(
+        "--reviewer-model", required=True,
+        help=("Exact running ID after checking the current provider catalog. "
+              f"Policy selects {frontier_reviewer('codex')} for Codex and "
+              f"{frontier_reviewer('claude')} for Claude. Stop on a mismatch."),
+    )
     parser.add_argument("--verdict", required=True, choices=sorted(compact_pair_loop.VALID_VERDICTS))
     parser.add_argument("--subject", required=True)
     parser.add_argument("--request", help="request path; default: the one HEAD added")

@@ -108,7 +108,7 @@ def load_family_prefixes(config_path: Path = MODEL_FAMILIES_CONFIG) -> dict[str,
 
 def load_review_admission(
     config_path: Path = MODEL_FAMILIES_CONFIG,
-) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
     payload = _load_config(config_path)
     admission = payload.get("review_admission")
     families = payload.get("families")
@@ -136,18 +136,26 @@ def load_review_admission(
         raise RuntimeError("active author models must be registered model IDs")
     if not reviewers <= authors:
         raise RuntimeError("active reviewer models must also be active authors")
-    if {families[model] for model in reviewers} != set(active_families):
-        raise RuntimeError("reviewer models must cover exactly the active families")
-    return active_families, authors, reviewers
+    if active_families != {"claude", "gpt"} or len(reviewers) != len(active_families) or (
+        {families[model] for model in reviewers} != active_families
+    ):
+        raise RuntimeError("select exactly one frontier reviewer per Claude and GPT family")
+    previous = unique_strings("previous_reviewer_models")
+    if previous & reviewers or not previous <= families.keys() or any(
+        families[model] not in active_families for model in previous
+    ):
+        raise RuntimeError("previous reviewers must be distinct retired IDs from review families")
+    return active_families, authors, reviewers, previous
 
 
 MODEL_PROVIDER_FAMILIES, MODEL_ID_REGISTRY, MODEL_DISPLAY_ALIASES = (
     load_model_families()
 )
 MODEL_FAMILY_PREFIXES = load_family_prefixes()
-CURRENT_REVIEW_FAMILIES, CURRENT_AUTHOR_MODEL_IDS, CURRENT_REVIEWER_MODEL_IDS = (
-    load_review_admission()
-)
+(
+    CURRENT_REVIEW_FAMILIES, CURRENT_AUTHOR_MODEL_IDS,
+    CURRENT_REVIEWER_MODEL_IDS, PREVIOUS_REVIEWER_MODEL_IDS,
+) = load_review_admission()
 # Families that have at least one active author; an unregistered point release
 # of one of them may author. Reviewers are always exact IDs.
 CURRENT_AUTHOR_FAMILIES = frozenset(
@@ -235,9 +243,23 @@ def model_is_current_author(model_id: str) -> bool:
     return _prefix_family(model_id) in CURRENT_AUTHOR_FAMILIES
 
 
+def frontier_reviewer(member: str) -> str:
+    """Return the trusted exact selection, never an older model or an alias."""
+    family = MEMBER_MODEL_FAMILIES.get(member)
+    for model in CURRENT_REVIEWER_MODEL_IDS:
+        if MODEL_ID_REGISTRY[model] == family:
+            return model
+    raise ValueError(f"no frontier reviewer for {member}")
+
+
 def model_is_current_reviewer(model_id: str) -> bool:
+    return model_id in CURRENT_REVIEWER_MODEL_IDS
+
+
+def model_is_historical_reviewer(model_id: str) -> bool:
+    """Read already published identities using their original alias rules."""
     record = _model_record(model_id)
-    return bool(record and record[0] in CURRENT_REVIEWER_MODEL_IDS)
+    return bool(record and record[0] in CURRENT_REVIEWER_MODEL_IDS | PREVIOUS_REVIEWER_MODEL_IDS)
 
 
 def models_are_current_review_pair(author_model: str, reviewer_model: str) -> bool:
@@ -247,7 +269,7 @@ def models_are_current_review_pair(author_model: str, reviewer_model: str) -> bo
         reviewer
         and author_family is not None
         and model_is_current_author(author_model)
-        and reviewer[0] in CURRENT_REVIEWER_MODEL_IDS
+        and model_is_current_reviewer(reviewer_model)
         and reviewer[1] in CURRENT_REVIEW_FAMILIES
         and author_family != reviewer[1]
     )

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from codex_protocol_model import frontier_reviewer
 from team_test_support import git
 
 
@@ -75,7 +76,7 @@ def report_body(
     request_commit: str,
     *,
     verdict: str = "GO",
-    reviewer_model: str = "claude-sonnet-5",
+    reviewer_model: str = frontier_reviewer("claude"),
     high_risk: bool = True,
     supersedes: str | None = None,
 ) -> str:
@@ -133,7 +134,7 @@ def add_report(
     reviewer: str = "claude",
     recipient: str = "codex",
     verdict: str = "GO",
-    reviewer_model: str = "claude-sonnet-5",
+    reviewer_model: str = frontier_reviewer("claude"),
     high_risk: bool = True,
     supersedes: str | None = None,
 ) -> tuple[str, str]:

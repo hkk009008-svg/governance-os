@@ -7,8 +7,10 @@ from pathlib import Path
 import pytest
 
 import ci_admission_gate as gate
+import mailbox_writer
 import review_flow
-from formal_review_support import commit, git, init_repo
+from codex_protocol_model import frontier_reviewer
+from formal_review_support import add_request, commit, git, init_repo
 
 
 def _candidate(tmp_path: Path) -> tuple[Path, str, str]:
@@ -29,7 +31,7 @@ def _publish(root: Path, base: str, head: str = "HEAD") -> tuple[str, str]:
 
 def _accept(root: Path, **overrides) -> tuple[str, str]:
     arguments = dict(
-        reviewer="claude", reviewer_model="claude-sonnet-5", verdict="GO",
+        reviewer="claude", reviewer_model=frontier_reviewer("claude"), verdict="GO",
         findings="The reviewed range is acceptable.",
         evidence="$ pytest -q\n→ passed", subject="GO on the control change",
     )
@@ -112,7 +114,7 @@ def test_cli_entry_points_round_trip(tmp_path: Path, monkeypatch, capsys) -> Non
     monkeypatch.setattr("sys.stdin", io.StringIO("Acceptable."))
     assert review_flow.accept_main([
         "--repo-root", str(root), "--reviewer", "claude", "--reviewer-model",
-        "claude-sonnet-5", "--verdict", "GO", "--subject", "GO", "--evidence-file", str(evidence),
+        frontier_reviewer("claude"), "--verdict", "GO", "--subject", "GO", "--evidence-file", str(evidence),
     ]) == 0
     assert review_flow.land_check_main(["--repo-root", str(root), "--base", base]) == 0
     assert "READY TO LAND" in capsys.readouterr().out
@@ -123,3 +125,12 @@ def test_cli_entry_points_round_trip(tmp_path: Path, monkeypatch, capsys) -> Non
         "--head", base, "--subject", "wrong head",
     ]) == 1
     assert "not the reviewed head" in capsys.readouterr().err
+
+
+def test_nonfrontier_reviewer_refused_before_publication(tmp_path: Path) -> None:
+    root, base, head = _candidate(tmp_path)
+    _, request = add_request(root, base, head)
+    with pytest.raises(mailbox_writer.MailboxWriterError, match="frontier ID"):
+        _accept(root, reviewer_model="claude-sonnet-5")
+    assert git(root, "rev-parse", "HEAD") == request
+    assert git(root, "status", "--porcelain") == ""
