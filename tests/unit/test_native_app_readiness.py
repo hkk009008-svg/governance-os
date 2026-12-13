@@ -6,6 +6,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 import native_app_readiness as native
 
 
@@ -333,6 +335,65 @@ def test_malformed_json_shapes_fail_closed_without_crashing(tmp_path: Path) -> N
     settings = tmp_path / "settings.json"
     settings.write_text('{"permissions": []}', encoding="utf-8")
     assert native.check_agy_permission(settings, tmp_path / "no-config.json").ok is False
+
+
+_PERMIT = {"allow": [native.AGY_TOOL_PERMISSION]}
+_SHARED_PERMIT = {"userSettings": {"globalPermissionGrants": _PERMIT}}
+
+
+@pytest.mark.parametrize(
+    ("shared", "cli", "reason"),
+    [
+        # An omitted key at any depth is an empty scope; the other scope's
+        # exact allow then decides.
+        (_SHARED_PERMIT, {}, None),
+        ({}, {"permissions": _PERMIT}, None),
+        ({"userSettings": {}}, {"permissions": _PERMIT}, None),
+        # A present key with a null or a list fails closed at every depth,
+        # even when the other scope grants exactly, and names that depth.
+        (_SHARED_PERMIT, {"permissions": None}, "AGY CLI settings is invalid: permissions must be"),
+        (_SHARED_PERMIT, {"permissions": []}, "AGY CLI settings is invalid: permissions must be"),
+        (_SHARED_PERMIT, None, "invalid: settings.json must be"),
+        ({"userSettings": None}, {"permissions": _PERMIT}, "invalid: userSettings must be"),
+        ({"userSettings": []}, {"permissions": _PERMIT}, "invalid: userSettings must be"),
+        ({"userSettings": {"globalPermissionGrants": None}}, {"permissions": _PERMIT},
+         "invalid: userSettings.globalPermissionGrants must be"),
+        ({"userSettings": {"globalPermissionGrants": []}}, {"permissions": _PERMIT},
+         "invalid: userSettings.globalPermissionGrants must be"),
+        ([], {"permissions": _PERMIT}, "invalid: config.json must be"),
+        # Deny and ask in either scope still override an allow in the other.
+        (_SHARED_PERMIT, {"permissions": {"deny": [native.AGY_TOOL_PERMISSION]}},
+         "AGY CLI settings deny rules override"),
+        ({"userSettings": {"globalPermissionGrants": {"ask": [native.AGY_TOOL_PERMISSION]}}},
+         {"permissions": _PERMIT}, "Antigravity shared config ask rules override"),
+    ],
+)
+def test_agy_permission_scopes_separate_omitted_keys_from_invalid_values(
+    tmp_path: Path, shared: object, cli: object, reason: str | None,
+) -> None:
+    config, settings = tmp_path / "config.json", tmp_path / "settings.json"
+    config.write_text(json.dumps(shared), encoding="utf-8")
+    settings.write_text(json.dumps(cli), encoding="utf-8")
+    result = native.check_agy_permission(settings, config)
+    assert result.ok is (reason is None), result.detail
+    if reason is not None:
+        assert reason in result.detail
+
+
+def test_agy_app_permission_reads_an_omitted_grant_as_asking(tmp_path: Path) -> None:
+    """The app row shares the scope reader: omitted asks, a null fails closed."""
+    config = tmp_path / "config.json"
+    observed = {}
+    for label, payload in (
+        ("omitted", {}), ("null", {"userSettings": {"globalPermissionGrants": None}}),
+        ("granted", _SHARED_PERMIT),
+    ):
+        config.write_text(json.dumps(payload), encoding="utf-8")
+        observed[label] = native.check_agy_app_permission(config)
+    assert not observed["omitted"].ok and "will ask" in observed["omitted"].detail
+    assert not observed["null"].ok
+    assert "userSettings.globalPermissionGrants must be" in observed["null"].detail
+    assert observed["granted"].ok
 
 
 def test_agy_permission_honors_deny_ask_allow_precedence(tmp_path: Path) -> None:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
 import check_coordination as coordination
@@ -45,6 +47,35 @@ def test_empty_current_mailbox_is_clean(tmp_path) -> None:
     assert state.pending == ()
     assert state.failed == ()
     assert coordination.run(root / "coordination") == []
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=UnicodeDecodeError,
+    reason="known defect older than PR #77, deferred: with a repository-local "
+    "core.quotePath=false, git ls-tree prints a committed mailbox name that is not "
+    "UTF-8 as raw bytes, and inspect_verify_review_state decodes them strictly, so "
+    "status and orient raise instead of reporting the entry",
+)
+def test_a_committed_non_utf8_mailbox_name_does_not_crash_the_inspection(tmp_path) -> None:
+    root = tmp_path / "repo"
+    init_repo(root)
+    blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"], cwd=root, input=b"x\n",
+        capture_output=True, check=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "update-index", "--index-info"], cwd=root,
+        input=b"100644 " + blob + b"\tcoordination/mailbox/sent/caf\xe9.md\n",
+        capture_output=True, check=True,
+    )
+    git(root, "commit", "-q", "-m", "a name in a legacy encoding")
+    try:  # control: Git's default quoting turns the byte into an ASCII escape
+        coordination.inspect_verify_review_state(root)
+    except UnicodeDecodeError as exc:
+        pytest.fail(f"the default-quoting control already raised: {exc}")
+    git(root, "config", "core.quotePath", "false")
+    coordination.inspect_verify_review_state(root)
 
 
 def test_unknown_current_mailbox_entry_is_fatal(tmp_path) -> None:

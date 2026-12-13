@@ -345,6 +345,56 @@ def test_review_state_key_covers_validator_code_and_policy(
     assert status._review_state_key(root) == seen[-1]
 
 
+def test_an_unencodable_validator_name_falls_back_to_an_uncached_state(
+    tmp_path, monkeypatch, hermetic_fixture_git,
+) -> None:
+    """A surrogate-escaped name is an unknown key, not a dashboard crash.
+
+    POSIX decodes a non-UTF-8 file name with surrogate escapes, which UTF-8
+    cannot encode. Simulated here so it runs on every platform; the POSIX test
+    below uses a real directory entry.
+    """
+    root, _request = _reviewed_repo(tmp_path)
+    cache = root / ".git" / status.REVIEW_STATE_CACHE_NAME
+    monkeypatch.setattr(status, "_cache_enabled", lambda: True)
+    expected = status._collect_review_state(root)
+    assert cache.is_file()  # control: an encodable key is cached
+    cache.unlink()
+
+    escaped = b"caf\xe9.py".decode("utf-8", "surrogateescape")
+    real = status._validator_digests
+    monkeypatch.setattr(
+        status, "_validator_digests", lambda base: [*real(base), f"pipeline/{escaped}:00"]
+    )
+    assert status._review_state_key(root) is None
+    assert status._collect_review_state(root) == expected
+    assert not cache.exists()
+
+
+@posix_review_cache
+def test_a_non_utf8_module_name_on_posix_keeps_status_working(
+    tmp_path, monkeypatch, hermetic_fixture_git,
+) -> None:
+    root, _request = _reviewed_repo(tmp_path)
+    validator = tmp_path / "validator"
+    (validator / "pipeline").mkdir(parents=True)
+    (validator / "pipeline/rule.py").write_bytes(b"RULE = 1\n")
+    monkeypatch.setattr(status, "_VALIDATOR_ROOT", validator, raising=False)
+    monkeypatch.setenv("PIPELINE_STATUS_CACHE", "1")
+    assert status._review_state_key(root) is not None  # control
+    try:
+        with open(os.fsencode(validator / "pipeline") + b"/caf\xe9.py", "wb") as handle:
+            handle.write(b"RULE = 2\n")
+    except OSError as exc:  # e.g. a file system that only stores UTF-8 names
+        pytest.skip(f"this file system refuses a non-UTF-8 name: {exc}")
+    assert any(
+        "\udce9" in path.name for path in (validator / "pipeline").glob("*.py")
+    )
+    assert status._review_state_key(root) is None
+    assert status._collect_review_state(root)["gate"]["status"] == "PASS"
+    assert not (root / ".git" / status.REVIEW_STATE_CACHE_NAME).exists()
+
+
 def test_validator_inputs_are_every_pipeline_module_and_policy_file() -> None:
     names = [item.split(":", 1)[0] for item in status._validator_digests(status._VALIDATOR_ROOT)]
     pipeline_dir = status._VALIDATOR_ROOT / "pipeline"

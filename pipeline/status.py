@@ -153,9 +153,12 @@ def _review_state_key(repo_root: Path) -> tuple[Path, str] | None:
         except FileNotFoundError:
             parts.append("worktree-mailbox-absent")
         parts.extend(_validator_digests(_VALIDATOR_ROOT))
+        # Inside the guard: a POSIX file name that is not valid UTF-8 arrives
+        # with surrogate escapes and cannot be encoded, which means "unknown",
+        # so the caller computes the state uncached.
+        key = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
     except Exception:
         return None
-    key = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
     return Path(common) / REVIEW_STATE_CACHE_NAME, key
 
 

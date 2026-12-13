@@ -382,20 +382,24 @@ _CLI_GRANTS = "AGY CLI settings"
 
 
 def _grant_scope(path: Path, keys: tuple[str, ...]) -> dict[str, list[str]] | None:
-    """One scope's deny/ask/allow rules: None if its file is absent, ValueError if invalid."""
+    """One scope's deny/ask/allow rules: None if its file is absent, ValueError if invalid.
+
+    An omitted key at any depth means the scope sets no rules. A key that is
+    present must hold an object at every depth, the last one included, so an
+    explicit null or a list fails closed instead of reading as "no rules".
+    """
     try:
         payload = read_structured(path)
     except FileNotFoundError:
         return None
-    shape = f"{'.'.join(keys)} must be an object"
-    for key in keys:
+    for depth, key in enumerate(keys):
         if not isinstance(payload, dict):
-            raise ValueError(shape)
-        payload = payload.get(key)
-    if payload is None:
-        return {}
+            raise ValueError(f"{'.'.join(keys[:depth]) or path.name} must be an object")
+        if key not in payload:
+            return {}
+        payload = payload[key]
     if not isinstance(payload, dict):
-        raise ValueError(shape)
+        raise ValueError(f"{'.'.join(keys)} must be an object")
     rules = {priority: payload.get(priority, []) for priority in ("deny", "ask", "allow")}
     for priority, values in rules.items():
         if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
