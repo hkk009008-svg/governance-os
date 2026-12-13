@@ -134,3 +134,11 @@ def test_ambiguous_frontier_or_missing_family_refused(tmp_path: Path) -> None:
         config.write_text(before + "active_reviewer_models = [" + bad + "]" + after.split("]", 1)[1], encoding="utf-8")
         with pytest.raises(RuntimeError, match="one|exactly"):
             model.load_review_admission(config)
+
+
+def test_registered_author_requires_exact_id_but_reviewer_retirement_is_separate():
+    assert model.model_is_current_author("gpt-6.3-astra")
+    assert not model.model_is_current_author("GPT-6.3-ASTRA")
+    assert not model.model_is_current_author("codex-gpt-6.3-astra")
+    assert model.model_is_current_author("gpt-5.6-sol")
+    assert not model.model_is_current_reviewer("gpt-5.6-sol")

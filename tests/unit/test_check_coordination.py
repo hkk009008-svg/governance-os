@@ -187,3 +187,43 @@ def test_uncommitted_request_is_visible_and_invalid(tmp_path) -> None:
     (root / path).write_text(text, encoding="utf-8")
     state = coordination.inspect_verify_review_state(root)
     assert state.pending[0].problem == "request is not committed"
+
+
+def test_stale_supersession_cannot_clear_an_open_fail(tmp_path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    git(root, "config", "core.autocrlf", "false")
+    first = commit(root, {"pipeline/control.py": "initial"}, "candidate")
+    request, trigger = add_request(root, base, first)
+    fail, original = add_report(root, request, trigger, verdict="FAIL", reviewer_model="claude-opus-5")
+    fix = commit(root, {"pipeline/control.py": "corrected"}, "fix")
+    second, publish = add_request(root, first, fix, stamp="2026-09-02T10-02-00Z")
+    path, stale = add_report(
+        root, second, publish, stamp="2026-09-02T10-03-00Z",
+        supersedes=f"{fail}@{original}", reviewer_model="claude-opus-5",
+    )
+    # Only the published history on the integration line is historical.
+    git(root, "update-ref", "refs/remotes/origin/main", original)
+    state = coordination.inspect_verify_review_state(root)
+    assert [item.report_path for item in state.failed] == [fail]
+    assert [item.path for item in state.pending] == [second]
+    assert "frontier ID" in (state.problem or "")
+    assert "different admitted model families" not in state.problem
+    # Advancing the integration reference leaves HEAD and the report bytes unchanged.
+    git(root, "update-ref", "refs/remotes/origin/main", stale)
+    historical = coordination.inspect_verify_review_state(root)
+    assert not historical.pending and not historical.failed and historical.problem is None
+
+
+def test_retired_approval_without_integration_ref_is_unverified(tmp_path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    git(root, "config", "core.autocrlf", "false")
+    git(root, "branch", "-M", "isolated")
+    head = commit(root, {"pipeline/control.py": "example"}, "change")
+    request, trigger = add_request(root, base, head)
+    path, _ = add_report(root, request, trigger, reviewer_model="claude-opus-5")
+    state = coordination.inspect_verify_review_state(root)
+    issues = coordination.run(root / "coordination", review_state=state)
+    assert not state.problem
+    assert any(i.kind == "admission_unverified" and path in i.message for i in issues)

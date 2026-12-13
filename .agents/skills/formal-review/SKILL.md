@@ -17,19 +17,31 @@ family. Verify the running session's exact provider ID and supported effort.
 Record the catalog check date, source, choice and effort in Evidence.
 
 Compare that ID with `active_reviewer_models` in the trusted integration
-policy. If the catalog, actual route and trusted selection disagree, stop
-before signing. Report the exact gap. Never use a fallback, alias or claimed
-replacement identity. To rotate a model, nominate its exact ID and family in
-`config/model-families.toml`, move the outgoing ID to
-`previous_reviewer_models`, and obtain independent approval under the
-previously trusted policy. Preserve old receipts. A policy candidate cannot
-authorize its own review.
+policy. For ordinary reviews, stop before signing if the catalog, actual
+route and trusted selection disagree. Report the gap. Never substitute
+another model silently or change the reported identity.
+
+For a reviewer rotation, register the new ID and family in
+`config/model-families.toml`, include the ID in `active_author_models` and
+replace the family's selection in `active_reviewer_models`. Move the prior
+reviewer to `previous_reviewer_models`. Author eligibility is separate.
+Keep the registered family for historical receipts.
+
+Only the previously trusted selection may review the rotation itself.
+Require a direct assignment for this transition and verify that the
+reviewer actually runs the trusted ID. Record both selections, the actual
+model and any catalog disagreement. If no independent reviewer can run
+an admitted ID, leave the review open. A candidate cannot authorize itself.
+From a separate trusted checkout use `bin/pipeline review accept --repo-root
+<candidate-checkout>` with the bound request, findings and evidence. Check
+the resulting chain with the trusted gate. After integration, new approvals
+must use the new selection. Preserve existing reports.
 
 Read the bound request from its committed path. Inspect the actual diff,
 reproduce material evidence, and attack the request's abuse classes when the
 risk is high. Do not edit the reviewed range.
 
-Publish exactly one GO, NITS, or FAIL with `bin/pipeline mail send`. Bind the
+Publish exactly one GO, NITS, or FAIL with `bin/pipeline review accept`. Bind the
 request path and commit, the actual reviewer model, findings, and executed
 evidence. High-risk reports use `Abuse Class Assessment: bound-to-request`.
 

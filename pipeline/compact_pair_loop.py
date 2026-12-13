@@ -285,9 +285,11 @@ def _parse_request_bytes(root: Path, path: str, raw: bytes, trigger_commit: str)
     )
 
 
-def validate_request_candidate(root: Path, request: VerifyRequest) -> list[str]:
+def validate_request_candidate(
+    root: Path, request: VerifyRequest, *, current_admission: bool = True
+) -> list[str]:
     violations: list[str] = []
-    if not codex_protocol_model.model_is_current_author(request.author_model):
+    if current_admission and not codex_protocol_model.model_is_current_author(request.author_model):
         violations.append("Author model is not currently admitted")
     if not codex_protocol_model.model_family_matches_member(
         request.author_model, request.author_member
@@ -329,15 +331,16 @@ def parse_verify_request_structure(
 
 
 def parse_verify_request(
-    root: Path, request_path: str | os.PathLike[str], trigger_commit: str
+    root: Path, request_path: str | os.PathLike[str], trigger_commit: str,
+    *, current_admission: bool = True,
 ) -> VerifyRequest:
     root = root.resolve()
-    key = (root, str(request_path), trigger_commit)
+    key = (root, str(request_path), trigger_commit, current_admission)
     reads = _request_reads.get()
     if reads is not None and key in reads:
         return reads[key]
     request = parse_verify_request_structure(root, request_path, trigger_commit)
-    violations = validate_request_candidate(root, request)
+    violations = validate_request_candidate(root, request, current_admission=current_admission)
     parents = _git(root, "show", "-s", "--format=%P", request.trigger_commit).decode().split()
     changed = _git(
         root,
@@ -582,8 +585,12 @@ def parse_verification_report_candidate(
     return _parse_report_bytes(root, final, _read_regular(root, candidate))
 
 
-def request_for_report(root: Path, report: VerificationReport) -> VerifyRequest:
-    return parse_verify_request(root, report.request_path, report.request_commit)
+def request_for_report(
+    root: Path, report: VerificationReport, *, current_admission: bool = True
+) -> VerifyRequest:
+    return parse_verify_request(
+        root, report.request_path, report.request_commit, current_admission=current_admission
+    )
 
 
 def _basic_report_violations(
@@ -619,7 +626,12 @@ def _basic_report_violations(
     if profile.requires_different_model and not pair_check(
         request.author_model, report.reviewer_model
     ):
-        violations.append("author and reviewer must use different admitted model families")
+        if not codex_protocol_model.models_are_independent(request.author_model, report.reviewer_model):
+            violations.append("author and reviewer must use different admitted model families")
+        elif not codex_protocol_model.model_is_current_author(request.author_model):
+            violations.append("author model is not currently admitted")
+        elif codex_protocol_model.model_is_current_reviewer(report.reviewer_model):
+            violations.append("model pair is not currently admitted")
     if profile.requires_abuse_class_assessment:
         if not request.abuse_class_assessment:
             violations.append("high-risk-control request lacks Abuse Class Assessment")
@@ -655,7 +667,7 @@ def _load_report_at_introduction(
     if changed != [f"A\t{path}"]:
         raise CompactPairError("Supersedes must name the report introduction commit")
     report = _parse_report_bytes(root, path, _git(root, "show", f"{commit}:{path}"))
-    request = request_for_report(root, report)
+    request = request_for_report(root, report, current_admission=False)
     basic = _basic_report_violations(report, request, current_admission=False)
     if basic:
         raise CompactPairError("superseded report is invalid: " + "; ".join(basic))
@@ -702,7 +714,7 @@ def validate_report(
 ) -> list[str]:
     root = root.resolve()
     try:
-        request = request_for_report(root, report)
+        request = request_for_report(root, report, current_admission=current_admission)
         resolved_history = _git(root, "rev-parse", f"{history_head}^{{commit}}").decode().strip()
         if not _is_ancestor(root, request.trigger_commit, resolved_history):
             raise CompactPairError("request commit is not in candidate history")

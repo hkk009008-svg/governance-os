@@ -50,7 +50,6 @@ for _path in (_REPO_ROOT, _SCRIPTS_DIR):
         sys.path.insert(0, _path)
 
 import compact_pair_loop as pair  # noqa: E402
-import codex_protocol_model as model  # noqa: E402
 import git_runner  # noqa: E402
 import mailbox_writer  # noqa: E402
 import protocol_mailbox  # noqa: E402
@@ -415,30 +414,22 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
 
     kinds = _known_kinds_at(root, head)
     parsed: dict[str, tuple[pair.VerificationReport, pair.VerifyRequest]] = {}
-    carried_from_base: set[str] = set()
+    introductions: dict[str, str] = {}
     for path in (item for item in touched_events if item.endswith(_REPORT_SUFFIX)):
         introduction = _introduction_commit(root, head, path)
-        try:
-            raw = _git(root, "show", f"{head}:{path}").encode("utf-8")
-        except AdmissionError:
-            # Retiring history is allowed, but trusted-base verdicts still
-            # govern until a valid superseding report exists.
-            try:
-                raw = _git(root, "show", f"{base}:{path}").encode("utf-8")
-            except AdmissionError:
-                outcome.skipped_reports.append(
-                    (path, "absent at integration base and candidate head")
-                )
-                continue
-            carried_from_base.add(path)
-        else:
-            if raw != _git(root, "show", f"{introduction}:{path}").encode("utf-8"):
-                raise AdmissionError(f"immutable review artifact changed: {path}")
+        # A catch-up merge compares both parents. A report pulled in from
+        # the trusted base is history, even when that diff shows an addition.
+        historical = _is_ancestor(root, introduction, base)
+        # All listed formal paths are append-only. A missing or unreadable
+        # blob is an error, never evidence that the report can be ignored.
+        raw = _git(root, "show", f"{head}:{path}").encode("utf-8")
+        if raw != _git(root, "show", f"{introduction}:{path}").encode("utf-8"):
+            raise AdmissionError(f"immutable review artifact changed: {path}")
         try:
             _validate_current_envelope(root, raw, path, kinds)
             report = pair.parse_verification_report_committed_bytes(root, path, raw)
         except (mailbox_writer.MailboxWriterError, pair.CompactPairError) as exc:
-            if pair.REPORT_RE.fullmatch(path):
+            if not historical and pair.REPORT_RE.fullmatch(path):
                 outcome.invalid_reports.append((path, str(exc)))
             outcome.skipped_reports.append((path, f"unparseable: {exc}"))
             continue
@@ -447,27 +438,26 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
         # must use that same candidate history, not the checkout's literal HEAD.
         violations = pair.validate_published_report(
             root, report, introduction, history_head=head,
-            # Retiring the reviewer must never erase a blocking FAIL.
-            current_admission=report.verdict != "FAIL",
+            current_admission=not historical and report.verdict != "FAIL",
         )
         if violations:
-            if pair.REPORT_RE.fullmatch(path):
+            if not historical and pair.REPORT_RE.fullmatch(path):
                 outcome.invalid_reports.append((path, "; ".join(violations)))
             outcome.skipped_reports.append((path, "; ".join(violations)))
             continue
-        try:
-            request = pair.request_for_report(root, report)
-        except pair.CompactPairError as exc:
-            outcome.skipped_reports.append((path, f"request binding invalid: {exc}"))
+        if historical:
+            outcome.skipped_reports.append((path, "already in integration history"))
             continue
+        # The request was validated above, under the same admission rules.
+        request = pair.request_for_report(root, report, current_admission=report.verdict != "FAIL")
         parsed[path] = report, request
+        introductions[path] = introduction
 
     superseded = {
         report.supersedes
         for report, _request in parsed.values()
         if report.supersedes
     }
-    introductions = {path: _introduction_commit(root, head, path) for path in parsed}
     reports_by_ref = {
         (path, introductions[path]): item for path, item in parsed.items()
     }
@@ -488,10 +478,9 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
                     root, report, request, reports_by_ref
                 )
                 failed_commits &= outcome.authority_commits.keys()
-                if failed_commits or path in carried_from_base or not model.model_is_current_reviewer(
-                    report.reviewer_model
-                ):
-                    outcome.blocking_failures.append((path, frozenset(failed_commits)))
+                # New, active failures block even in a report-only range.
+                # A change of reviewer identity cannot retire a finding.
+                outcome.blocking_failures.append((path, frozenset(failed_commits)))
             continue
         if request.risk_class != pair.HIGH_RISK_CONTROL:
             outcome.skipped_reports.append(
@@ -546,7 +535,7 @@ def render(outcome: Outcome, *, verbose: bool = False) -> str:
         lines.extend(f"  invalid report: {path} — {reason}" for path, reason in outcome.invalid_reports)
         lines.append("  RESULT: BLOCKED — invalid formal review")
         return "\n".join(lines)
-    if not outcome.authority_commits:
+    if not outcome.authority_commits and outcome.admitted:
         lines.append(
             "  no authority-surface commits in range — admitted without review "
             "requirement (ordinary/material verification still applies)"

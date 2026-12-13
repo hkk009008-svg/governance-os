@@ -237,10 +237,12 @@ def models_are_independent(author_model: str, reviewer_model: str) -> bool:
 
 
 def model_is_current_author(model_id: str) -> bool:
+    if not isinstance(model_id, str) or not model_id:
+        return False
     record = _model_record(model_id)
     if record:
-        return record[0] in CURRENT_AUTHOR_MODEL_IDS
-    return _prefix_family(model_id) in CURRENT_AUTHOR_FAMILIES
+        return model_id in CURRENT_AUTHOR_MODEL_IDS
+    return model_id == model_id.casefold() and _prefix_family(model_id) in CURRENT_AUTHOR_FAMILIES
 
 
 def frontier_reviewer(member: str) -> str:
