@@ -10,7 +10,7 @@ schema_version = 1
 # Desktop-team membership is not review admission. Current high-risk review
 # remains closed to the Claude and GPT model families; AGY/Gemini may advise and
 # collaborate through the team adapter but cannot issue the formal verdict.
-# Any listed desktop model may author; only listed Claude/GPT models may review.
+# Author eligibility is separate from reviewer selection.
 active_families = ["claude", "gpt"]
 active_author_models = [
     "claude-fable-5-2",
@@ -32,8 +32,8 @@ active_author_models = [
     "gemini-3.8-flash-high",
     "gpt-oss-120b-medium",
 ]
-# Known retired identities stay readable in older verdicts. This is an
-# exclusion list. New frontier releases require no change here.
+# Excluded identities remain readable if they occur in past verdicts.
+# An exclusion does not imply an earlier approval or provider retirement.
 retired_reviewer_models = [
     "gpt-6.2-astra",
     "claude-opus-5",

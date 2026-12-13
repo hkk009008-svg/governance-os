@@ -326,7 +326,7 @@ def parse_verify_request_structure(
     ).decode("utf-8", "strict").splitlines()
     if changed != [f"A\t{path}"]:
         raise CompactPairError("verify-request must be added by its trigger commit")
-    raw = _git(root, "show", f"{trigger}:{path}")
+    raw = _git(root, "cat-file", "blob", f"{trigger}:{path}")
     return _parse_request_bytes(root, path, raw, trigger)
 
 
@@ -659,7 +659,7 @@ def _load_report_at_introduction(
     ).decode("utf-8", "strict").splitlines()
     if changed != [f"A\t{path}"]:
         raise CompactPairError("Supersedes must name the report introduction commit")
-    report = _parse_report_bytes(root, path, _git(root, "show", f"{commit}:{path}"))
+    report = _parse_report_bytes(root, path, _git(root, "cat-file", "blob", f"{commit}:{path}"))
     request = request_for_report(root, report, current_admission=False)
     basic = _basic_report_violations(report, request, current_admission=False)
     if basic:

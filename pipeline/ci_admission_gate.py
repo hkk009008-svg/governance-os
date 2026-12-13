@@ -273,7 +273,7 @@ def _artifact_changes(root: Path, base: str, head: str) -> tuple[list[str], list
 def _known_kinds_at(root: Path, head: str) -> frozenset[str]:
     """Read the candidate commit's kind registry, never checkout bytes."""
 
-    text = _git(root, "show", f"{head}:coordination/mailbox/kinds.txt")
+    text = _git(root, "cat-file", "blob", f"{head}:coordination/mailbox/kinds.txt")
     kinds = frozenset(
         line.strip()
         for line in text.splitlines()
@@ -422,8 +422,8 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
         historical = _is_ancestor(root, introduction, base)
         # All listed formal paths are append-only. A missing or unreadable
         # blob is an error, never evidence that the report can be ignored.
-        raw = _git(root, "show", f"{head}:{path}").encode("utf-8")
-        if raw != _git(root, "show", f"{introduction}:{path}").encode("utf-8"):
+        raw = _git(root, "cat-file", "blob", f"{head}:{path}").encode("utf-8")
+        if raw != _git(root, "cat-file", "blob", f"{introduction}:{path}").encode("utf-8"):
             raise AdmissionError(f"immutable review artifact changed: {path}")
         try:
             _validate_current_envelope(root, raw, path, kinds)

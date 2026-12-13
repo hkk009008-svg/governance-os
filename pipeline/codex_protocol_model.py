@@ -196,11 +196,8 @@ def _prefix_family(model_id: str) -> str | None:
     """Family of an unregistered ID by name prefix; None when registered or unknown.
 
     Registered tokens are refused here as well as by the exact-record check
-    in the callers, so a retired registry entry stays retired even if one of
-    the two guards were bypassed. Author admission is the only consumer that
-    grants anything, and an author grants nothing: repository bytes could
-    always name any admitted ID, so exact author matching only ever caught
-    typos and new releases.
+    in the callers, so a retired registry entry stays retired. Recognizing
+    a family alone cannot establish reviewer eligibility or task fit.
     """
     normalized = _normalize(model_id)
     if normalized is None:

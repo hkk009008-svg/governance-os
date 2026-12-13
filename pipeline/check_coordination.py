@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -116,13 +117,33 @@ def _current_formal_paths(root: Path) -> tuple[list[str], list[str], list[str]]:
 
 def _immutable_bytes(root: Path, path: str, commit: str) -> bytes:
     worktree = compact_pair_loop._read_regular(root, path)
-    current = _git(root, "show", f"HEAD:{path}")
-    introduced = _git(root, "show", f"{commit}:{path}")
+    current = _git(root, "cat-file", "blob", f"HEAD:{path}")
+    introduced = _git(root, "cat-file", "blob", f"{commit}:{path}")
     if worktree != current:
         raise RuntimeError("formal artifact differs from committed HEAD")
     if current != introduced:
         raise RuntimeError("formal artifact changed after publication")
     return current
+
+
+def _reviewing_policy_change(
+    root: Path, base: str, report: compact_pair_loop.VerificationReport
+) -> bool:
+    """Only the trusted base can approve replacing its own reviewer rules."""
+    if selection_problem(report.reviewer_model, Path(report.path).name[:10], report.evidence):
+        return False
+    request = compact_pair_loop.request_for_report(root, report)
+    policy = "config/model-families.toml"
+    if not _git(root, "diff", "--name-only", base, request.reviewed_head, "--", policy):
+        return False
+    if not _git(root, "ls-tree", base, "--", policy):
+        return False
+    raw = _git(root, "cat-file", "blob", f"{base}:{policy}")
+    prior = tomllib.loads(raw.decode("utf-8")).get("review_admission", {})
+    # Read the predecessor's ID list only for this transition. It never
+    # grants coverage. The independent admission job still has to pass.
+    allowed = prior.get("active_reviewer_models") if isinstance(prior, dict) else None
+    return isinstance(allowed, list) and report.reviewer_model in allowed
 
 
 @compact_pair_loop.request_read_scope()
@@ -204,6 +225,11 @@ def inspect_verify_review_state(
             incoming = approval and base is not None and not compact_pair_loop._is_ancestor(
                 root, commit, base
             )
+            if incoming and not reviewer_id_is_eligible(report.reviewer_model) and (
+                _reviewing_policy_change(root, base, report)
+            ):
+                unverified.append(path)
+                incoming = False
             violations = compact_pair_loop.validate_published_report(
                 root, report, commit, current_admission=incoming
             )
@@ -214,7 +240,7 @@ def inspect_verify_review_state(
                 unverified.append(path)
             if violations:
                 raise compact_pair_loop.CompactPairError("; ".join(violations))
-        except (OSError, RuntimeError, UnicodeError, compact_pair_loop.CompactPairError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             problems.append(f"{path}: {exc}")
             continue
         parsed_reports.append((path, commit, report))
@@ -299,8 +325,8 @@ def run(
     for path in state.unverified_approvals:
         issues.append(CoordIssue(
             path, "admission_unverified", "ADVISORY",
-            f"{path} has unverified approval eligibility. No integration ref was found. "
-            "Run review land-check with an explicit base before treating a finding as closed.",
+            f"{path} requires confirmation by the trusted integration policy. "
+            "Run the trusted review land-check before treating a finding as closed.",
         ))
     for request in state.pending:
         if not request.valid:

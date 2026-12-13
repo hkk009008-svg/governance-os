@@ -542,7 +542,7 @@ def test_a_report_read_error_cannot_be_treated_as_an_absent_report(tmp_path, mon
     read = gate._git
 
     def unreadable(repo, *args, **kwargs):
-        if args == ("show", f"{report}:{path}"):
+        if args == ("cat-file", "blob", f"{report}:{path}"):
             raise gate.AdmissionError("filename too long")
         return read(repo, *args, **kwargs)
 

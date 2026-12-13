@@ -227,3 +227,30 @@ def test_retired_approval_without_integration_ref_is_unverified(tmp_path) -> Non
     issues = coordination.run(root / "coordination", review_state=state)
     assert not state.problem
     assert any(i.kind == "admission_unverified" and path in i.message for i in issues)
+
+
+def test_only_trusted_predecessor_can_admit_a_policy_transition(tmp_path) -> None:
+    import ci_admission_gate as gate
+
+    root = tmp_path / "repo"
+    init_repo(root)
+    git(root, "config", "core.autocrlf", "false")
+    policy = "config/model-families.toml"
+    previous = '[review_admission]\nactive_reviewer_models = ["claude-fable-5-1"]\n'
+    base = commit(root, {policy: previous}, "previous reviewer policy")
+    git(root, "update-ref", "refs/remotes/origin/main", base)
+    head = commit(root, {policy: "[review_admission]\n"}, "replace reviewer policy")
+    request, trigger = add_request(root, base, head)
+    path, tip = add_report(root, request, trigger, reviewer_model="claude-fable-5-1")
+    state = coordination.inspect_verify_review_state(root)
+    assert state.problem is None and state.unverified_approvals == (path,)
+    issues = coordination.run(root / "coordination", review_state=state)
+    assert [(i.kind, i.severity) for i in issues] == [("admission_unverified", "ADVISORY")]
+    # The dashboard cannot issue an approval on the candidate's own authority.
+    assert not gate.evaluate(root, base, tip).admitted
+
+    git(root, "checkout", "-qb", "unlisted-reviewer", trigger)
+    add_report(root, request, trigger, reviewer_model="claude-opus-5")
+    rejected = coordination.inspect_verify_review_state(root)
+    assert "frontier ID" in (rejected.problem or "")
+    assert not rejected.unverified_approvals
