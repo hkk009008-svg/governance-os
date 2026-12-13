@@ -7,11 +7,9 @@
 schema_version = 1
 
 [review_admission]
-# Desktop-team membership is not review admission. Current high-risk review
-# remains closed to the Claude and GPT model families; AGY/Gemini may advise and
-# collaborate through the team adapter but cannot issue the formal verdict.
-# Author eligibility is separate from reviewer selection.
-active_families = ["claude", "gpt"]
+# Each desktop member may review another member's work with a current
+# model in its own family. Author eligibility is separate.
+active_families = ["claude", "gpt", "gemini"]
 active_author_models = [
     "claude-fable-5-2",
     "gpt-6.3-astra",

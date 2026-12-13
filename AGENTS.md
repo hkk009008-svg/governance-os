@@ -46,10 +46,11 @@ authority-surface commit states its rationale in the commit body.
 ## Formal review
 
 [Risk classes](docs/protocol/agents/risk-classes.md) define the boundary.
-The author owns fixes. A non-author Codex or Claude uses the [current best
+The author owns fixes. An independent member uses the [current best
 frontier model](.agents/skills/formal-review/SKILL.md) for one GO, NITS or
 FAIL on the exact range. High-risk controls require a different family and
-abuse-class analysis. AGY may author, test and challenge but never sign.
+abuse-class analysis. Codex, Claude and AGY have equal authority. No one
+may review their own contribution.
 Use `review publish` and `review accept` for append-only `verify-request` and
 `verification-report` files in `coordination/mailbox/sent/`. Only a valid
 `Supersedes` report retires a verdict.

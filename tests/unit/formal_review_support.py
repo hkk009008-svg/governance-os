@@ -4,16 +4,17 @@ from pathlib import Path
 
 from team_test_support import git
 
+AGY_REVIEWER = "gemini-9-pro"  # Synthetic future ID for admission tests.
 CLAUDE_REVIEWER = "claude-fable-5-2"
 CODEX_REVIEWER = "gpt-6.3-astra"
 
 
 def frontier_line(model_id: str, date: str) -> str:
-    catalog = (
-        "https://platform.claude.com/docs/en/models/overview"
-        if model_id.startswith("claude-")
-        else "https://developers.openai.com/api/docs/models"
-    )
+    catalog = {
+        "claude": "https://platform.claude.com/docs/en/models/overview",
+        "gemini": "https://aistudio.google.com/docs/models",
+        "gpt": "https://developers.openai.com/api/docs/models",
+    }[model_id.partition("-")[0]]
     return (
         f"Frontier: {date} | {model_id} | {catalog} | high | "
         "Best available for reviewing approval and supersession logic"
@@ -41,7 +42,7 @@ def commit(root: Path, files: dict[str, str], message: str) -> str:
     for relative, content in files.items():
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8", newline="\n")
         git(root, "add", "--", relative)
     git(root, "commit", "-q", "-m", message)
     return git(root, "rev-parse", "HEAD")

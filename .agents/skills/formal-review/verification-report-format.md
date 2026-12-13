@@ -20,7 +20,8 @@ $ <executed command>
 ```
 
 For GO and NITS, the reviewer writes the Frontier line once in Evidence
-after checking the catalog and session. Use the exact [OpenAI](https://developers.openai.com/api/docs/models)
-or [Claude](https://platform.claude.com/docs/en/models/overview) link
+after checking the catalog and session. Use the exact [OpenAI](https://developers.openai.com/api/docs/models),
+[Claude](https://platform.claude.com/docs/en/models/overview) or
+[Gemini](https://aistudio.google.com/docs/models) link
 for the corresponding family. Use the UTC day of publication. A FAIL can
 be reported without this line.
