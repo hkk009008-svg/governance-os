@@ -140,3 +140,37 @@ def test_nonfrontier_reviewer_refused_before_publication(tmp_path: Path) -> None
         _accept(root, reviewer_model="claude-sonnet-5")
     assert git(root, "rev-parse", "HEAD") == request
     assert git(root, "status", "--porcelain") == ""
+
+
+def test_one_input_review_preserves_the_bound_evidence(tmp_path, monkeypatch):
+    root, base, head = _candidate(tmp_path)
+    monkeypatch.setattr("sys.stdin", io.StringIO("Review the exact range."))
+    assert review_flow.publish_main([
+        "--repo-root", str(root), "--author", "codex", "--author-model", "gpt-6.3-astra",
+        "--reviewer", "claude", "--risk-class", "high-risk-control", "--base", base,
+        "--abuse-class", "Stale approvals",
+    ]) == 0
+    request = git(root, "rev-parse", "HEAD")
+    assert head[:12] in git(root, "log", "-1", "--format=%s")
+    args = ["--repo-root", str(root), "--reviewer", "claude",
+            "--reviewer-model", CLAUDE_REVIEWER, "--verdict", "GO"]
+    def submit(selection):
+        text = f"Reproduced the refusal.\n## Evidence\n{selection}\n$ pytest -q\n→ passed\n"
+        monkeypatch.setattr("sys.stdin", io.StringIO(text))
+        return review_flow.accept_main(args)
+
+    short = "Frontier: high | Best available for the ancestry review"
+    wrong = frontier_line("gpt-6.3-astra", datetime.now(timezone.utc).date().isoformat())
+    for bad in [wrong, short + "\n" + wrong, short + "\n" + short, "Frontier: high | ", ""]:
+        assert submit(bad) == 1
+        assert git(root, "rev-parse", "HEAD") == request
+        assert not list((root / "coordination/mailbox/sent").glob("*verification-report.md"))
+        assert not git(root, "status", "--porcelain")
+
+    assert submit(short) == 0
+    report, = (root / "coordination/mailbox/sent").glob("*verification-report.md")
+    body = report.read_text(encoding="utf-8")
+    assert f"Frontier: {report.name[:10]} | {CLAUDE_REVIEWER} | " in body
+    assert "https://platform.claude.com/docs/en/models/overview | high | Best available" in body
+    assert f"@{request}" in body and head[:12] in git(root, "log", "-1", "--format=%s")
+    assert gate.evaluate(root, base, git(root, "rev-parse", "HEAD")).admitted

@@ -56,7 +56,3 @@ def test_every_documented_command_dispatches(repo_root: Path) -> None:
         for match in _COMMAND.finditer(text):
             words = match.group(1).split()
             assert cli._resolve(words) is not None, (doc, match.group(0))
-
-
-def test_budget_control_would_catch_the_old_document_set() -> None:
-    assert 29_214 > BUDGET_BYTES

@@ -195,8 +195,11 @@ def test_review_state_cache_hits_only_for_an_identical_repository_fingerprint(
     calls.clear()
     warm = status._collect_review_state(root)
     assert warm == cold and cold["gate"]["status"] == "PASS"
-    assert len(calls) <= 4 < cold_calls
-    assert cache.is_file() and os.stat(cache).st_mode & 0o777 == 0o600
+    if os.name == "nt":
+        assert not cache.exists() and len(calls) == cold_calls
+    else:
+        assert len(calls) <= 4 < cold_calls
+        assert cache.is_file() and os.stat(cache).st_mode & 0o777 == 0o600
 
     # Tampering with a published artifact in the worktree is a miss, not a stale
     # PASS: first a different-length rewrite, then a same-length rewrite with
@@ -227,7 +230,10 @@ def test_review_state_cache_hits_only_for_an_identical_repository_fingerprint(
     assert len(calls) > 4
     cache.write_text("{not json", encoding="utf-8")
     assert status._collect_review_state(root)["gate"]["status"] == "PASS"
-    assert json.loads(cache.read_text(encoding="utf-8"))["state"]["pending"] == []
+    if os.name == "nt":
+        assert cache.read_text(encoding="utf-8") == "{not json"
+    else:
+        assert json.loads(cache.read_text(encoding="utf-8"))["state"]["pending"] == []
 
 
 def test_pending_request_uses_current_reviewer_field(monkeypatch) -> None:

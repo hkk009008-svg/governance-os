@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import compact_pair_loop
-from codex_protocol_model import reviewer_id_is_eligible, selection_problem
+from codex_protocol_model import RETIRED_REVIEWER_IDS, reviewer_id_is_eligible, selection_problem
 import git_runner
 import protocol_mailbox
 
@@ -211,6 +211,8 @@ def inspect_verify_review_state(
         tuple[str, str, compact_pair_loop.VerificationReport]
     ] = []
     unverified: list[str] = []
+    rechecked: set[str] | None = None
+    closed_requests: set[tuple[str, str]] = set()
     for path in reports:
         commit = _introduction_commit(root, path)
         if commit is None:
@@ -230,6 +232,17 @@ def inspect_verify_review_state(
             ):
                 unverified.append(path)
                 incoming = False
+            elif incoming and report.reviewer_model in RETIRED_REVIEWER_IDS:
+                # Only the admission gate decides whether a current review
+                # covered the obsolete report. Do not apply its Supersedes.
+                if rechecked is None:
+                    import ci_admission_gate
+
+                    head = _git(root, "rev-parse", "HEAD").decode().strip()
+                    rechecked = ci_admission_gate.evaluate(root, base, head).rechecked_reports
+                if path in rechecked:
+                    closed_requests.add((report.request_path, report.request_commit))
+                    continue
             violations = compact_pair_loop.validate_published_report(
                 root, report, commit, current_admission=incoming
             )
@@ -263,6 +276,25 @@ def inspect_verify_review_state(
         if report.verdict == "FAIL"
         and (report.request_path, report.request_commit) not in parsed_requests
     ]
+    # A single accepted correction retires earlier requests for that exact
+    # failure in its own ancestry. It never supplies a verdict on another issue.
+    for _, _, report in active_reports:
+        if not report.supersedes or report.verdict not in compact_pair_loop.ADMITTING_VERDICTS:
+            continue
+        key = (report.request_path, report.request_commit)
+        if key not in parsed_requests:
+            continue
+        _, latest = parsed_requests[key]
+        ref = ("- " + "@".join(report.supersedes),)
+        if not latest or latest.finding_refs != ref:
+            continue
+        for earlier, (_, other) in parsed_requests.items():
+            if (other and other.finding_refs == ref and other.reviewed_base == latest.reviewed_base
+                    and other.risk_class == latest.risk_class and other.author_member == latest.author_member
+                    and other.reviewer_member == latest.reviewer_member
+                    and compact_pair_loop._is_ancestor(root, other.trigger_commit, latest.reviewed_head)):
+                closed_requests.add(earlier)
+
     for (path, commit), (current, _parsed) in parsed_requests.items():
         if not current.valid or not commit:
             pending.append(current)
@@ -284,7 +316,9 @@ def inspect_verify_review_state(
                     reviewer_member=current.reviewer_member,
                 )
             )
-        elif any(item[2].verdict in compact_pair_loop.ADMITTING_VERDICTS for item in matches):
+        elif (path, commit) in closed_requests or any(
+            item[2].verdict in compact_pair_loop.ADMITTING_VERDICTS for item in matches
+        ):
             continue
         elif any(
             report.request_path == path and report.request_commit == commit

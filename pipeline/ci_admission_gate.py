@@ -49,6 +49,7 @@ for _path in (_REPO_ROOT, _SCRIPTS_DIR):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from codex_protocol_model import RETIRED_REVIEWER_IDS
 import compact_pair_loop as pair  # noqa: E402
 import git_runner  # noqa: E402
 import mailbox_writer  # noqa: E402
@@ -144,6 +145,7 @@ class Outcome:
     coverages: list[Coverage] = field(default_factory=list)
     blocking_failures: list[tuple[str, frozenset[str]]] = field(default_factory=list)
     skipped_reports: list[tuple[str, str]] = field(default_factory=list)
+    rechecked_reports: set[str] = field(default_factory=set)
     uncovered: dict[str, tuple[str, ...]] = field(default_factory=dict)
     artifact_mutations: list[str] = field(default_factory=list)
     invalid_reports: list[tuple[str, str]] = field(default_factory=list)
@@ -194,7 +196,7 @@ def authority_commits(root: Path, base: str, head: str) -> dict[str, tuple[str, 
     """Map each range commit touching an authority surface to those paths."""
 
     marker = "__admission_commit__:"
-    revisions = _git(root, "rev-list", f"{base}..{head}")
+    revisions = _git(root, "rev-list", f"{base}..{head}", "--")
     output = _git(
         root,
         "diff-tree",
@@ -238,7 +240,7 @@ def _artifact_changes(root: Path, base: str, head: str) -> tuple[list[str], list
     publication grammar. Rename detection is disabled: moving an artifact deletes it.
     """
     marker = "__artifact_commit__:"
-    revisions = _git(root, "rev-list", f"{base}..{head}")
+    revisions = _git(root, "rev-list", f"{base}..{head}", "--")
     output = _git(
         root,
         "diff-tree",
@@ -319,7 +321,7 @@ def _reviewed_commits(root: Path, request: pair.VerifyRequest) -> frozenset[str]
         output = _git(
             root,
             "rev-list",
-            f"{request.reviewed_base}..{request.reviewed_head}",
+            f"{request.reviewed_base}..{request.reviewed_head}", "--",
         )
     except AdmissionError:
         # A report about another repository resolves nowhere here and simply
@@ -415,6 +417,7 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
     kinds = _known_kinds_at(root, head)
     parsed: dict[str, tuple[pair.VerificationReport, pair.VerifyRequest]] = {}
     introductions: dict[str, str] = {}
+    retired: dict[str, str] = {}
     for path in (item for item in touched_events if item.endswith(_REPORT_SUFFIX)):
         introduction = _introduction_commit(root, head, path)
         # A catch-up merge compares both parents. A report pulled in from
@@ -436,9 +439,10 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
         # Trusted PR admission deliberately keeps the checkout at the base and
         # reads the fetched candidate by explicit SHA. Supersession ancestry
         # must use that same candidate history, not the checkout's literal HEAD.
+        stale = report.verdict in pair.ADMITTING_VERDICTS and report.reviewer_model in RETIRED_REVIEWER_IDS
         violations = pair.validate_published_report(
             root, report, introduction, history_head=head,
-            current_admission=not historical and report.verdict != "FAIL",
+            current_admission=not historical and not stale and report.verdict != "FAIL",
         )
         if violations:
             if not historical and pair.REPORT_RE.fullmatch(path):
@@ -447,6 +451,11 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
             continue
         if historical:
             outcome.skipped_reports.append((path, "already in integration history"))
+            continue
+        if stale:
+            # Never use an obsolete approval for coverage or supersession.
+            retired[path] = introduction
+            outcome.skipped_reports.append((path, "retired reviewer"))
             continue
         # The request was validated above, under the same admission rules.
         request = pair.request_for_report(root, report, current_admission=report.verdict != "FAIL")
@@ -513,6 +522,11 @@ def evaluate(root: Path, base: str, head: str) -> Outcome:
     covered: set[str] = set()
     for coverage in outcome.coverages:
         covered |= coverage.reviewed_commits
+    for path, introduction in retired.items():
+        if introduction in covered:
+            outcome.rechecked_reports.add(path)
+        else:
+            outcome.invalid_reports.append((path, "Retired frontier ID. Review the full branch again."))
     outcome.uncovered = {
         commit: paths
         for commit, paths in outcome.authority_commits.items()

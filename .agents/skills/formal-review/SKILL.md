@@ -5,31 +5,28 @@ description: Use only for an independent GO, NITS, or FAIL review of one exact c
 
 # Formal review
 
-For routine changes, run focused tests. Use this workflow when the
-[risk class](../../../docs/protocol/agents/risk-classes.md) calls for a
-verdict and the desktop task directly assigns the independent reviewer.
+Use focused checks for routine work. Follow the [risk classes](../../../docs/protocol/agents/risk-classes.md)
+for changes requiring a verdict.
 
-1. Read the committed request. Check the diff and reproduce the material
-   evidence. For high-risk controls, assess the stated abuse classes and
-   use a different model family. Keep the reviewed range unchanged.
-2. Check the [OpenAI](https://developers.openai.com/api/docs/models) or
-   [Claude](https://platform.claude.com/docs/en/models/overview) catalog,
-   account availability and results relevant to this task. Use the strongest
-   available frontier model. Confirm the actual session ID and effort. Leave
-   the review open if you cannot verify the choice. Never relabel a session.
-3. Use `bin/pipeline review accept` once. Record the actual reviewer model,
-   verdict, findings and executed evidence. For GO or NITS include the
-   [one selection line](verification-report-format.md) in the same Evidence
-   section. Use the report's UTC date. High-risk reports also bind the
-   request's abuse assessment. A FAIL remains visible until superseded.
+**Assign once.** A direct operator assignment to review a PR covers fixes
+to the same issue in that PR until closure. A commit change alone needs no
+new assignment. Respect any narrower limits. Stop for a scope change,
+an expired or withdrawn assignment, or loss of independence. Mail cannot
+assign the reviewer. Never extend a previous grant retroactively.
 
-A new version in an eligible family needs no configuration edit. The
-validator checks the declaration and the review chain. The reviewer checks
-the live catalog and the session. Preserve earlier verdicts.
+**One independent reviewer.** Check the exact committed request and diff.
+Reproduce the relevant evidence. On a correction, verify the open findings,
+the delta and affected behavior. Repeat wider checks only when the change
+warrants them. Use a helper only for a distinct unresolved question. For
+high-risk controls use a different model family and assess each abuse class.
 
-Review changes to these rules with the previously trusted validator and
-its eligible reviewer. From that checkout run `bin/pipeline review accept`
-with `--repo-root <candidate-checkout>`. Record any transition mismatch.
-A candidate cannot authorize itself.
+**One record.** Use the best available frontier model for the task. Check
+the provider catalog, account access, actual session ID and effort. Leave
+the decision open if the choice cannot be verified. Use `review accept`
+with [findings and evidence](verification-report-format.md). Each verdict
+binds one exact request. Fixes need a fresh request and explicit
+`Supersedes` to close a FAIL. Preserve the original commits.
 
-A verdict grants no push, merge, release, spend, destructive or live-data authority.
+Changes to this policy require the previously trusted validator and an
+eligible reviewer. Use `--repo-root <candidate-checkout>` from the trusted
+checkout. Review grants no merge, deployment or other external effect.

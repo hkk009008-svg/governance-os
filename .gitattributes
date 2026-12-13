@@ -1,0 +1,2 @@
+# Review evidence is compared byte-for-byte with its Git blob.
+coordination/mailbox/sent/*.md text eol=lf

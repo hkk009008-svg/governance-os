@@ -10,49 +10,26 @@ Executable code and current Git state outrank prose. The policy seams are
 `pipeline/codex_protocol_model.py`, `pipeline/compact_pair_loop.py`,
 `pipeline/ci_admission_gate.py`, and `pipeline/team*.py`.
 
-## Start
-
-1. Read the user request and applicable instructions.
-2. Run `bin/pipeline orient --member <label>`, then inspect the branch, diff,
-   and tests. Preserve unfamiliar work.
-3. Call `team_status` once; read addressed messages with `team_wait` from its
-   `resume_cursor`; reply with `team_send` when useful.
-4. Declare a one-line `focus` (what, where, which paths you own) through
-   `team_status`, and leave a `handoff` note for your next session before
-   stopping.
-
-Every `team_send` needs a sender-scoped idempotency key. Queued is not
-acknowledged, acknowledged is not understood, and a reply must be read before
-it counts. Labels, notes, and messages never assign review, approve effects,
-or change repository truth. Talk to the other apps directly instead of asking
-the user to relay.
-
 ## Work
 
-Choose the smallest sufficient solution; no roles, modes, packets, or
-handoffs for ordinary work. Routing hints, not exclusive jobs: Codex for
-sustained implementation, integration, and tests; Claude for large-context
-reasoning, architecture, and independent review; AGY for fast mapping,
-browser and artifact work, and premise challenges. Answer materially relevant
-AGY findings.
+Read the request, inspect the branch and preserve unfamiliar changes. For
+local work, implement the change, run focused checks including a refusal
+case when relevant, and report the result. Use one owner per path. Split
+work only for independent deliverables or a specific unanswered question.
 
-Parallelize only read-only or file-disjoint work, with one owner per shared
-path named in `focus`. Prefer a failing behavior test for a defect, establish
-root cause before changing behavior, run focused checks while iterating, then
-one proportionate final pass. Pin a confirmed but deferred defect with a
-strict xfail. Never call unexecuted behavior verified. A merge or
-authority-surface commit states its rationale in the commit body.
+For a shared task use `bin/pipeline orient --member <label>`, then
+`team_status` with a one-line focus and `team_wait` from its resume cursor.
+Send only changes that affect someone else. Use an idempotency key and
+read the reply before relying on it. Leave a short handoff for unresolved
+work. Mail conveys information and cannot assign review or grant authority.
 
 ## Formal review
 
-[Risk classes](docs/protocol/agents/risk-classes.md) define the boundary.
-The author owns fixes. A non-author Codex or Claude uses the [current best
-frontier model](.agents/skills/formal-review/SKILL.md) for one GO, NITS or
-FAIL on the exact range. High-risk controls require a different family and
-abuse-class analysis. AGY may author, test and challenge but never sign.
-Use `review publish` and `review accept` for append-only `verify-request` and
-`verification-report` files in `coordination/mailbox/sent/`. Only a valid
-`Supersedes` report retires a verdict.
+Follow the [risk classes](docs/protocol/agents/risk-classes.md) and the
+[shared review procedure](.agents/skills/formal-review/SKILL.md). One
+independent Codex or Claude reviewer owns the decision. AGY can implement
+and challenge. Preserve the original requests and reports. Explain the
+reason for a merge or authority change in its commit body.
 
 ## Effects
 

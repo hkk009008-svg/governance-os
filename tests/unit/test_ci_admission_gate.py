@@ -570,3 +570,42 @@ def test_new_frontier_can_approve_but_a_name_alone_cannot(tmp_path):
         result = gate.evaluate(root, start, bad)
         assert not result.admitted and result.invalid_reports
         assert "Frontier" in gate.render(result)
+
+
+@pytest.mark.parametrize("verdict", ["GO", "NITS"])
+def test_a_fresh_review_can_cover_an_unmerged_retired_approval(tmp_path, verdict):
+    import check_coordination
+
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    git(root, "update-ref", "refs/remotes/origin/main", base)
+    head = commit(root, {"pipeline/control.py": "change"}, "control")
+    request, trigger = add_request(root, base, head)
+    stale, old = add_report(root, request, trigger, reviewer_model="claude-opus-5", verdict=verdict)
+    assert not gate.evaluate(root, base, old).admitted
+
+    request, trigger = add_request(root, base, old, stamp="2026-09-02T10-02-00Z")
+    fresh, tip = add_report(root, request, trigger, stamp="2026-09-02T10-03-00Z")
+    outcome = gate.evaluate(root, base, tip)
+    assert outcome.admitted, gate.render(outcome)
+    assert [c.path for c in outcome.coverages] == [fresh]
+    assert stale in dict(outcome.skipped_reports)
+    state = check_coordination.inspect_verify_review_state(root)
+    assert not state.problem and not state.failed and not state.pending
+
+
+def test_fresh_review_cannot_launder_a_retired_supersession(tmp_path):
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    candidate = commit(root, {"pipeline/control.py": "control"}, "candidate")
+    request, published = add_request(root, base, candidate)
+    failure, first = add_report(root, request, published, verdict="FAIL")
+    fix = commit(root, {"pipeline/control.py": "fix"}, "fix")
+    request, trigger = add_request(root, candidate, fix, stamp="2026-09-02T10-02-00Z")
+    _, stale = add_report(root, request, trigger, stamp="2026-09-02T10-03-00Z",
+                          supersedes=f"{failure}@{first}", reviewer_model="claude-opus-5")
+    request, trigger = add_request(root, base, stale, stamp="2026-09-02T10-04-00Z")
+    _, tip = add_report(root, request, trigger, stamp="2026-09-02T10-05-00Z")
+    outcome = gate.evaluate(root, base, tip)
+    assert not outcome.admitted and not outcome.uncovered
+    assert [path for path, _ in outcome.blocking_failures] == [failure]

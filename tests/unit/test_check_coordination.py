@@ -254,3 +254,27 @@ def test_only_trusted_predecessor_can_admit_a_policy_transition(tmp_path) -> Non
     rejected = coordination.inspect_verify_review_state(root)
     assert "frontier ID" in (rejected.problem or "")
     assert not rejected.unverified_approvals
+
+
+def test_one_correction_closes_only_earlier_requests_for_the_same_finding(tmp_path):
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "bad"}, "candidate")
+    req, trigger = add_request(root, base, head)
+    fail, first = add_report(root, req, trigger, verdict="FAIL")
+    ref = f"{fail}@{first}"
+    fix = commit(root, {"pipeline/control.py": "fixed"}, "fix")
+    other, unrelated = add_request(root, head, fix, stamp="2026-09-02T10-02-00Z")
+
+    def correction(stamp, tip):
+        body = request_body(head, tip) + f"\n\n## Finding Refs\n\n- {ref}"
+        path, text = event(stamp, "codex", "claude", "verify-request", body)
+        return path, commit(root, {path: text}, "request correction")
+
+    _, earlier = correction("2026-09-02T10-03-00Z", unrelated)
+    latest, trigger = correction("2026-09-02T10-04-00Z", earlier)
+    assert len(coordination.inspect_verify_review_state(root).pending) == 3
+    add_report(root, latest, trigger, stamp="2026-09-02T10-05-00Z", supersedes=ref)
+    state = coordination.inspect_verify_review_state(root)
+    assert not state.failed and not state.problem
+    assert [item.path for item in state.pending] == [other]

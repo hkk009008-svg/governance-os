@@ -46,7 +46,7 @@ adapter handshakes without launching a model.
 `high-risk-control` also needs different model families and explicit
 abuse-class analysis. The author publishes one exact-range `verify-request`
 and the reviewer one bound `verification-report` (GO, NITS, or FAIL), both
-through the fixed writer behind `bin/pipeline mail send` into
+through `review publish` and `review accept` into
 `coordination/mailbox/sent/`, append-only.
 
 `pipeline/compact_pair_loop.py` validates artifacts, range ancestry,

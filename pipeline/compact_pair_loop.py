@@ -73,6 +73,7 @@ class VerifyRequest:
     risk_class: str
     abuse_class_assessment: tuple[str, ...]
     outcome: str
+    finding_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -282,6 +283,8 @@ def _parse_request_bytes(root: Path, path: str, raw: bytes, trigger_commit: str)
             lines, required=profile.requires_abuse_class_assessment
         ),
         outcome=outcome,
+        finding_refs=tuple(line.strip() for line in (_section(lines, "## Finding Refs", optional=True) or [])
+                           if line.strip()),
     )
 
 

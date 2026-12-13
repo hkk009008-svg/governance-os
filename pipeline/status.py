@@ -69,7 +69,8 @@ def collect_git(repo_root: Path) -> dict:
 
 def _cache_enabled() -> bool:
     """Opt-out switch for the dashboard cache (tests and probes set it to 0)."""
-    return os.environ.get("PIPELINE_STATUS_CACHE", "1") != "0"
+    # POSIX owner checks and file modes are unavailable on Windows.
+    return os.name != "nt" and os.environ.get("PIPELINE_STATUS_CACHE", "1") != "0"
 
 
 def _entry_digest(entry: os.DirEntry, info: os.stat_result) -> str:
@@ -100,6 +101,7 @@ def _review_state_key(repo_root: Path) -> tuple[Path, str] | None:
     """
     import check_coordination  # type: ignore
     import compact_pair_loop  # type: ignore
+    import ci_admission_gate  # type: ignore
     import codex_protocol_model as model  # type: ignore
 
     try:
@@ -125,7 +127,7 @@ def _review_state_key(repo_root: Path) -> tuple[Path, str] | None:
                     )
         except FileNotFoundError:
             parts.append("worktree-mailbox-absent")
-        for module in (check_coordination, compact_pair_loop, model):
+        for module in (check_coordination, compact_pair_loop, ci_admission_gate, model):
             parts.append(hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest())
     except Exception:
         return None

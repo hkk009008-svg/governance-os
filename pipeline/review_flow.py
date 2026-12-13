@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import ci_admission_gate
+import codex_protocol_model as models
 import compact_pair_loop
 import git_runner
 import mailbox_writer
@@ -84,7 +86,7 @@ def publish_request(
     base: str,
     head: str,
     outcome: str,
-    subject: str,
+    subject: str | None = None,
     abuse_classes: tuple[str, ...] = (),
     finding_refs: tuple[str, ...] = (),
 ) -> tuple[str, str]:
@@ -97,6 +99,8 @@ def publish_request(
             f"HEAD is {current[:12]}, not the reviewed head {reviewed_head[:12]}; "
             "check out the reviewed head so the request commit follows it directly"
         )
+    if subject is None:
+        subject = reviewed_head[:12]
     body = compact_pair_loop.compose_request(
         root,
         author_member=author,
@@ -142,7 +146,15 @@ def compose_report(
         lines.append(f"Supersedes: {supersedes}")
     lines += ["", "## Findings", "", findings.strip()]
     if evidence.strip():
-        lines += ["", "## Evidence", "", evidence.strip()]
+        lines += ["", "## Evidence", ""]
+        for line in evidence.strip().splitlines():
+            # Only expand an explicit short choice. Leave full declarations
+            # untouched so the writer can reject conflicts or stale dates.
+            if line.startswith("Frontier: ") and line.count("|") == 1:
+                day = datetime.now(timezone.utc).date()
+                catalog = models.REVIEW_CATALOGS.get(models.model_family(reviewer_model), "")
+                line = f"Frontier: {day} | {reviewer_model} | {catalog} | {line.removeprefix('Frontier: ')}"
+            lines.append(line)
     return "\n".join(lines)
 
 
@@ -154,7 +166,7 @@ def accept_request(
     verdict: str,
     findings: str,
     evidence: str,
-    subject: str,
+    subject: str | None = None,
     request_path: str | None = None,
     supersedes: str | None = None,
 ) -> tuple[str, str]:
@@ -173,6 +185,8 @@ def accept_request(
         raise ReviewFlowError(
             f"the request names {request.reviewer_member} as reviewer, not {reviewer}"
         )
+    if subject is None:
+        subject = request.reviewed_head[:12]
     body = compose_report(
         verdict=verdict,
         request_path=request_path,
@@ -247,7 +261,7 @@ def publish_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--risk-class", required=True)
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", default="HEAD")
-    parser.add_argument("--subject", required=True)
+    parser.add_argument("--subject", help="default: reviewed commit ID")
     parser.add_argument("--outcome-file", default="-")
     parser.add_argument("--abuse-class", action="append", default=[])
     parser.add_argument("--finding-ref", action="append", default=[])
@@ -279,7 +293,7 @@ def accept_main(argv: list[str] | None = None) -> int:
         prog="bin/pipeline review accept",
         description=(
             "Publish and commit one bound verification-report directly after the "
-            "request commit at HEAD (Findings from --findings-file or stdin)."
+            "request commit at HEAD. Supply findings then ## Evidence together on stdin or in a file."
         ),
     )
     parser.add_argument("--repo-root", type=Path, default=ROOT)
@@ -289,24 +303,28 @@ def accept_main(argv: list[str] | None = None) -> int:
         help="Exact running model ID. For GO/NITS, include the Frontier selection in Evidence.",
     )
     parser.add_argument("--verdict", required=True, choices=sorted(compact_pair_loop.VALID_VERDICTS))
-    parser.add_argument("--subject", required=True)
+    parser.add_argument("--subject", help="default: reviewed commit ID")
     parser.add_argument("--request", help="request path; default: the one HEAD added")
     parser.add_argument("--findings-file", default="-")
     parser.add_argument(
         "--evidence-file",
-        help="Executed commands and results. For approval include one line: "
-             "Frontier: YYYY-MM-DD | model ID | provider catalog URL | effort | reason",
+        help="Optional separate evidence. Include Frontier: effort | reason and command results for approval.",
     )
     parser.add_argument("--supersedes")
     arguments = parser.parse_args(argv)
     try:
+        findings = _read_text(arguments.findings_file)
+        if arguments.evidence_file:
+            evidence = _read_text(arguments.evidence_file)
+        else:
+            findings, _, evidence = findings.partition("\n## Evidence\n")
         relative, commit = accept_request(
             arguments.repo_root,
             reviewer=arguments.reviewer,
             reviewer_model=arguments.reviewer_model,
             verdict=arguments.verdict,
-            findings=_read_text(arguments.findings_file),
-            evidence=_read_text(arguments.evidence_file) if arguments.evidence_file else "",
+            findings=findings,
+            evidence=evidence,
             subject=arguments.subject,
             request_path=arguments.request,
             supersedes=arguments.supersedes,

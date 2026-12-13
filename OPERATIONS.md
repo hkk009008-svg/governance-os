@@ -8,10 +8,7 @@
    and the newest artifacts in one digest. `status` shows the same without a
    member view; `--verbose` adds historical unresolved FAILs; `--json` is
    machine-readable.
-3. Call `team_status` once and read addressed messages with `team_wait` from
-   its `resume_cursor`. Set your `focus` now and your `handoff` before you
-   stop; both are observational.
-4. Start the scoped work directly.
+3. For shared work follow the [team instructions](AGENTS.md#work).
 
 ## Verify
 
@@ -31,25 +28,14 @@ with `--desktop`.
 
 ## Formal review
 
-For `material-behavior` or `high-risk-control`, commit the candidate, then:
+For a change that needs a verdict, the author runs `review publish` at
+the candidate head. The assigned reviewer runs `review accept` on that
+request with [one input](.agents/skills/formal-review/verification-report-format.md).
+Both subjects default to the reviewed commit ID. Follow the
+[assignment and correction rules](.agents/skills/formal-review/SKILL.md).
 
-```bash
-bin/pipeline review publish --help
-bin/pipeline review accept --help
-bin/pipeline review land-check --help
-bin/pipeline check admission --base <full-sha> --head <full-sha>
-```
-
-For a formal review the author runs `review publish` at the candidate
-head. The independent reviewer checks out that request, inspects the diff,
-reproduces the tests and runs `review accept`. Record the [frontier
-selection](.agents/skills/formal-review/SKILL.md) in the existing Evidence
-section. New versions in eligible families need no registry update.
-Preserve the request and verdict commits. For a correction, bind a fresh
-request to the changed range and explicitly supersede the earlier failure.
-
-Run `review land-check` before landing. Fast-forward or merge the reviewed
-chain. Squashing discards its reviewed commit identities.
+Run `review land-check` before landing. Keep the reviewed commits intact
+with a fast-forward or merge commit.
 
 `status` and `check` describe mailbox health. `check admission` evaluates an
 explicit range with the code in the current checkout; the PR workflow runs the

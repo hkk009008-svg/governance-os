@@ -156,6 +156,8 @@ def test_foreign_family_or_obsolete_pin_is_refused(tmp_path: Path) -> None:
 
 def test_registered_author_requires_exact_id_but_reviewer_retirement_is_separate():
     assert model.model_is_current_author("gpt-6.3-astra")
+    assert model.model_is_current_author("gpt-6.2-astra")
+    assert not model.reviewer_id_is_eligible("gpt-6.2-astra")
     assert not model.model_is_current_author("GPT-6.3-ASTRA")
     assert not model.model_is_current_author("codex-gpt-6.3-astra")
     assert model.model_is_current_author("gpt-5.6-sol")

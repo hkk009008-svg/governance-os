@@ -2,7 +2,6 @@
 name: money-gate-reviewer
 description: Read-only adversarial review of spend and cost-enforcement changes.
 tools: Read, Grep, Glob, Bash
-model: sonnet
 ---
 
 # Spend-control reviewer
