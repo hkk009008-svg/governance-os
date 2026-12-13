@@ -142,6 +142,9 @@ def publish(
         # Binary and exclusive: the file on disk is exactly the blob staged
         # below, on Windows as well, and an existing path is never replaced.
         try:
+            # The reader refuses a path whose directories traverse a link; the
+            # writer must refuse the same path before it creates anything there.
+            safe_io.reject_linked_parents(root, relative)
             safe_io.create_exclusive(destination, raw)
         except FileExistsError as exc:
             raise MailboxWriterError("timestamp collision; retry in one second") from exc

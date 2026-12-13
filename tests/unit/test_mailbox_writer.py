@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -426,6 +427,48 @@ def test_git_stage_failure_removes_the_created_artifact(tmp_path, monkeypatch) -
             body=request_body(base, head),
         )
     assert list((root / "coordination/mailbox/sent").glob("*verify-request.md")) == []
+
+
+def _link_directory(link: Path, target: Path) -> None:
+    """Make ``link`` a directory link to ``target``: a junction on Windows, a symlink elsewhere."""
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True
+        )
+        return
+    link.symlink_to(target, target_is_directory=True)
+
+
+def test_writer_refuses_a_linked_parent_and_leaves_file_and_index_unchanged(
+    tmp_path, monkeypatch
+) -> None:
+    """The reader refuses a linked parent; the writer must refuse the same path first.
+
+    Before the guard, ``publish`` created the artifact through the link and
+    staged it; the reader then refused the path the writer had just made.
+    """
+
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sent = root / "coordination/mailbox/sent"
+    shutil.rmtree(sent)
+    _link_directory(sent, outside)
+    index_before = git(root, "ls-files", "--stage")
+    monkeypatch.setattr(mailbox_writer, "datetime", _FixedDateTime)
+    with pytest.raises(mailbox_writer.MailboxWriterError, match="traverses"):
+        mailbox_writer.publish(
+            root,
+            sender="codex",
+            recipient="claude",
+            kind="verify-request",
+            subject="review control",
+            body=request_body(base, head),
+        )
+    assert list(outside.iterdir()) == []  # nothing was written through the link
+    assert git(root, "ls-files", "--stage") == index_before  # nothing was staged
 
 
 def test_envelope_validation_accepts_plain_and_online(tmp_path) -> None:
