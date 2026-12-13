@@ -11,10 +11,12 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 import compact_pair_loop
+from codex_protocol_model import reviewer_id_is_eligible, selection_problem
 import git_runner
 import protocol_mailbox
 
@@ -53,6 +55,7 @@ class VerifyReviewState:
     failed: tuple[FailedVerifyRequest, ...]
     problem: str | None = None
     historical_failed: tuple[FailedVerifyRequest, ...] = ()
+    unverified_approvals: tuple[str, ...] = ()
 
 
 def _git(root: Path, *arguments: str) -> bytes:
@@ -61,6 +64,14 @@ def _git(root: Path, *arguments: str) -> bytes:
         detail = result.stderr.decode("utf-8", "replace").strip()
         raise RuntimeError(detail or f"git {arguments[0]} failed")
     return result.stdout
+
+
+def integration_tip(root: Path) -> str | None:
+    """Find the integration ref for the dashboard. Admission uses its explicit range."""
+    remote, local = "refs/remotes/origin/main", "refs/heads/main"
+    rows = _git(root, "for-each-ref", "--format=%(refname) %(objectname)", remote, local)
+    refs = dict(row.split(" ", 1) for row in rows.decode("utf-8", "replace").splitlines())
+    return refs.get(remote) or refs.get(local)
 
 
 def _introduction_commit(root: Path, path: str) -> str | None:
@@ -106,13 +117,33 @@ def _current_formal_paths(root: Path) -> tuple[list[str], list[str], list[str]]:
 
 def _immutable_bytes(root: Path, path: str, commit: str) -> bytes:
     worktree = compact_pair_loop._read_regular(root, path)
-    current = _git(root, "show", f"HEAD:{path}")
-    introduced = _git(root, "show", f"{commit}:{path}")
+    current = _git(root, "cat-file", "blob", f"HEAD:{path}")
+    introduced = _git(root, "cat-file", "blob", f"{commit}:{path}")
     if worktree != current:
         raise RuntimeError("formal artifact differs from committed HEAD")
     if current != introduced:
         raise RuntimeError("formal artifact changed after publication")
     return current
+
+
+def _reviewing_policy_change(
+    root: Path, base: str, report: compact_pair_loop.VerificationReport
+) -> bool:
+    """Only the trusted base can approve replacing its own reviewer rules."""
+    if selection_problem(report.reviewer_model, Path(report.path).name[:10], report.evidence):
+        return False
+    request = compact_pair_loop.request_for_report(root, report)
+    policy = "config/model-families.toml"
+    if not _git(root, "diff", "--name-only", base, request.reviewed_head, "--", policy):
+        return False
+    if not _git(root, "ls-tree", base, "--", policy):
+        return False
+    raw = _git(root, "cat-file", "blob", f"{base}:{policy}")
+    prior = tomllib.loads(raw.decode("utf-8")).get("review_admission", {})
+    # Read the predecessor's ID list only for this transition. It never
+    # grants coverage. The independent admission job still has to pass.
+    allowed = prior.get("active_reviewer_models") if isinstance(prior, dict) else None
+    return isinstance(allowed, list) and report.reviewer_model in allowed
 
 
 @compact_pair_loop.request_read_scope()
@@ -143,6 +174,7 @@ def inspect_verify_review_state(
         tuple[CurrentVerifyRequest, compact_pair_loop.VerifyRequest | None],
     ] = {}
 
+    base = integration_tip(root) if requests or reports else None
     for path in requests:
         commit = _introduction_commit(root, path)
         assigned = Path(path).name.split("-to-", 1)[1].removesuffix(
@@ -156,7 +188,10 @@ def inspect_verify_review_state(
             continue
         try:
             _immutable_bytes(root, path, commit)
-            parsed = compact_pair_loop.parse_verify_request(root, path, commit)
+            parsed = compact_pair_loop.parse_verify_request(
+                root, path, commit,
+                current_admission=bool(base and not compact_pair_loop._is_ancestor(root, commit, base)),
+            )
         except (OSError, RuntimeError, UnicodeError, compact_pair_loop.CompactPairError) as exc:
             current = CurrentVerifyRequest(path, commit, assigned, False, str(exc))
             parsed_requests[(path, commit)] = (current, None)
@@ -175,6 +210,7 @@ def inspect_verify_review_state(
     parsed_reports: list[
         tuple[str, str, compact_pair_loop.VerificationReport]
     ] = []
+    unverified: list[str] = []
     for path in reports:
         commit = _introduction_commit(root, path)
         if commit is None:
@@ -183,12 +219,28 @@ def inspect_verify_review_state(
         try:
             _immutable_bytes(root, path, commit)
             report = compact_pair_loop.parse_verification_report(root, path)
-            violations = compact_pair_loop.validate_published_report(
-                root, report, commit
+            # Preserve historical and blocking verdicts. An incoming approval
+            # must be eligible today before it can clear an earlier failure.
+            approval = report.verdict in compact_pair_loop.ADMITTING_VERDICTS
+            incoming = approval and base is not None and not compact_pair_loop._is_ancestor(
+                root, commit, base
             )
+            if incoming and not reviewer_id_is_eligible(report.reviewer_model) and (
+                _reviewing_policy_change(root, base, report)
+            ):
+                unverified.append(path)
+                incoming = False
+            violations = compact_pair_loop.validate_published_report(
+                root, report, commit, current_admission=incoming
+            )
+            if approval and base is None and (
+                not reviewer_id_is_eligible(report.reviewer_model)
+                or selection_problem(report.reviewer_model, Path(path).name[:10], report.evidence)
+            ):
+                unverified.append(path)
             if violations:
                 raise compact_pair_loop.CompactPairError("; ".join(violations))
-        except (OSError, RuntimeError, UnicodeError, compact_pair_loop.CompactPairError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             problems.append(f"{path}: {exc}")
             continue
         parsed_reports.append((path, commit, report))
@@ -246,6 +298,7 @@ def inspect_verify_review_state(
 
     return VerifyReviewState(
         pending=tuple(sorted(pending, key=lambda item: item.path)),
+        unverified_approvals=tuple(unverified),
         failed=tuple(sorted(failed, key=lambda item: item.report_path)),
         problem="; ".join(problems) if problems else None,
         historical_failed=tuple(sorted(historical_failed, key=lambda item: item.report_path)),
@@ -269,6 +322,12 @@ def run(
                 state.problem,
             )
         )
+    for path in state.unverified_approvals:
+        issues.append(CoordIssue(
+            path, "admission_unverified", "ADVISORY",
+            f"{path} requires confirmation by the trusted integration policy. "
+            "Run the trusted review land-check before treating a finding as closed.",
+        ))
     for request in state.pending:
         if not request.valid:
             issues.append(

@@ -101,6 +101,7 @@ def _review_state_key(repo_root: Path) -> tuple[Path, str] | None:
     """
     import check_coordination  # type: ignore
     import compact_pair_loop  # type: ignore
+    import codex_protocol_model as model  # type: ignore
 
     try:
         head = _run_git(repo_root, ["rev-parse", "--verify", "HEAD^{commit}"])
@@ -110,7 +111,10 @@ def _review_state_key(repo_root: Path) -> tuple[Path, str] | None:
         tree = _run_git(
             repo_root, ["ls-tree", "-r", "HEAD", "--", "coordination/mailbox/sent"]
         )
-        parts = [head, tree]
+        parts = [
+            head, tree, check_coordination.integration_tip(repo_root) or "",
+            hashlib.sha256(model.MODEL_FAMILIES_CONFIG.read_bytes()).hexdigest(),
+        ]
         sent = repo_root / "coordination/mailbox/sent"
         try:
             with os.scandir(sent) as entries:
@@ -122,7 +126,7 @@ def _review_state_key(repo_root: Path) -> tuple[Path, str] | None:
                     )
         except FileNotFoundError:
             parts.append("worktree-mailbox-absent")
-        for module in (check_coordination, compact_pair_loop):
+        for module in (check_coordination, compact_pair_loop, model):
             parts.append(hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest())
     except Exception:
         return None
@@ -141,6 +145,7 @@ def _state_from_json(data: dict):
             check_coordination.FailedVerifyRequest(**item) for item in data["failed"]
         ),
         problem=data["problem"],
+        unverified_approvals=tuple(data.get("unverified_approvals", ())),
         historical_failed=tuple(
             check_coordination.FailedVerifyRequest(**item)
             for item in data["historical_failed"]
@@ -266,6 +271,8 @@ def _collect_review_state(repo_root: Path) -> dict:
                 f"remediate failed review for {failed.request_path}@"
                 f"{failed.request_commit}"
             )
+    elif review_state.unverified_approvals:
+        next_action = next(i.message for i in advisories if i.kind == "admission_unverified")
     elif current is not None:
         next_action = (
             f"{current.reviewer_member} reviews the exact committed request"

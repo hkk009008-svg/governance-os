@@ -45,15 +45,15 @@ authority-surface commit states its rationale in the commit body.
 
 ## Formal review
 
-`docs/protocol/agents/risk-classes.md` defines the boundary. There, the
-`author` owns the candidate and remediation, and a non-author Codex or Claude
-`reviewer` owns one GO, NITS, or FAIL verdict for the exact committed range.
-High-risk controls need a different model family and abuse-class analysis.
-AGY may author, test, and challenge, but not issue the verdict. Publish only
-`verify-request` and `verification-report`, with `review publish` and
-`review accept` (the fixed writer behind `bin/pipeline mail send`), into
-`coordination/mailbox/sent/`: artifacts are append-only and a verdict is
-retired only by a valid `Supersedes` report.
+[Risk classes](docs/protocol/agents/risk-classes.md) define the boundary.
+The author owns fixes. An independent member uses the [current best
+frontier model](.agents/skills/formal-review/SKILL.md) for one GO, NITS or
+FAIL on the exact range. High-risk controls require a different family and
+abuse-class analysis. Codex, Claude and AGY have equal authority. No one
+may review their own contribution.
+Use `review publish` and `review accept` for append-only `verify-request` and
+`verification-report` files in `coordination/mailbox/sent/`. Only a valid
+`Supersedes` report retires a verdict.
 
 ## Effects
 

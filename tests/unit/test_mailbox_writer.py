@@ -6,15 +6,20 @@ from pathlib import Path
 import pytest
 
 import mailbox_writer
-from formal_review_support import commit, event, git, init_repo, report_body, request_body
+from formal_review_support import (
+    AGY_REVIEWER, CLAUDE_REVIEWER, CODEX_REVIEWER, commit, event, git, init_repo,
+    report_body, request_body,
+)
 
 
 class _FixedDateTime:
+    day = "2026-09-02"
+
     @classmethod
     def now(cls, _timezone):
         from datetime import datetime
 
-        return datetime.fromisoformat("2026-09-02T10:00:00+00:00")
+        return datetime.fromisoformat(f"{cls.day}T10:00:00+00:00")
 
 
 def test_writer_publishes_and_stages_exact_request(tmp_path, monkeypatch) -> None:
@@ -59,11 +64,11 @@ def test_writer_accepts_only_formal_artifacts(kind: str) -> None:
     assert mailbox_writer.new_write_envelope_problem(kind, "codex", "claude")
 
 
-def test_agy_cannot_publish_a_verdict() -> None:
+def test_agy_cannot_publish_a_self_review() -> None:
     problem = mailbox_writer.new_write_envelope_problem(
-        "verification-report", "agy", "codex"
+        "verification-report", "agy", "agy"
     )
-    assert problem == "verification-report publisher must be codex or claude"
+    assert "self-addressed" in problem
 
 
 def test_envelope_validation_binds_filename_sender(tmp_path) -> None:
@@ -79,8 +84,10 @@ def test_envelope_validation_binds_filename_sender(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("author,author_model,reviewer,reviewer_model", (
-    ("codex", "gpt-5.6-sol", "claude", "claude-sonnet-5"),
-    ("claude", "claude-sonnet-5", "codex", "gpt-5.6-sol"),
+    ("codex", "gpt-5.6-sol", "claude", CLAUDE_REVIEWER),
+    ("claude", "claude-sonnet-5", "codex", CODEX_REVIEWER),
+    ("codex", "gpt-5.6-sol", "agy", AGY_REVIEWER),
+    ("claude", "claude-sonnet-5", "agy", AGY_REVIEWER),
 ))
 def test_report_publication_reproduces_request_binding(
     tmp_path, monkeypatch, author, author_model, reviewer, reviewer_model,
@@ -103,7 +110,10 @@ def test_report_publication_reproduces_request_binding(
         recipient=author,
         kind="verification-report",
         subject="GO",
-        body=report_body(request_path, request_commit, reviewer_model=reviewer_model),
+        body=report_body(
+            request_path, request_commit, reviewer_model=reviewer_model,
+            date=_FixedDateTime.day,
+        ),
     )
     assert report_path.endswith(f"{reviewer}-to-{author}-verification-report.md")
 

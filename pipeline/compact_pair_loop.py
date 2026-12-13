@@ -37,16 +37,17 @@ def request_read_scope():
 
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+_MEMBER = "|".join(protocol_mailbox.APP_MEMBERS)
 REQUEST_RE = re.compile(
     r"coordination/mailbox/sent/"
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z-"
-    r"(?P<author>codex|claude|agy)-to-(?P<reviewer>codex|claude)-"
+    rf"(?P<author>{_MEMBER})-to-(?P<reviewer>{_MEMBER})-"
     r"verify-request\.md"
 )
 REPORT_RE = re.compile(
     r"coordination/mailbox/sent/"
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}Z-"
-    r"(?P<reviewer>codex|claude)-to-(?P<recipient>codex|claude|agy|all)-"
+    rf"(?P<reviewer>{_MEMBER})-to-(?P<recipient>{_MEMBER}|all)-"
     r"verification-report\.md"
 )
 MAX_EVENT_BYTES = 262_144
@@ -161,7 +162,9 @@ def _read_regular(root: Path, path: str) -> bytes:
             raise CompactPairError("artifact path traverses a symlink")
     descriptor = os.open(
         root / path,
-        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        # Compare the exact artifact size before decoding, including CRLF on Windows.
+        os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
     )
     try:
         before = os.fstat(descriptor)
@@ -283,9 +286,11 @@ def _parse_request_bytes(root: Path, path: str, raw: bytes, trigger_commit: str)
     )
 
 
-def validate_request_candidate(root: Path, request: VerifyRequest) -> list[str]:
+def validate_request_candidate(
+    root: Path, request: VerifyRequest, *, current_admission: bool = True
+) -> list[str]:
     violations: list[str] = []
-    if not codex_protocol_model.model_is_current_author(request.author_model):
+    if current_admission and not codex_protocol_model.model_is_current_author(request.author_model):
         violations.append("Author model is not currently admitted")
     if not codex_protocol_model.model_family_matches_member(
         request.author_model, request.author_member
@@ -322,20 +327,21 @@ def parse_verify_request_structure(
     ).decode("utf-8", "strict").splitlines()
     if changed != [f"A\t{path}"]:
         raise CompactPairError("verify-request must be added by its trigger commit")
-    raw = _git(root, "show", f"{trigger}:{path}")
+    raw = _git(root, "cat-file", "blob", f"{trigger}:{path}")
     return _parse_request_bytes(root, path, raw, trigger)
 
 
 def parse_verify_request(
-    root: Path, request_path: str | os.PathLike[str], trigger_commit: str
+    root: Path, request_path: str | os.PathLike[str], trigger_commit: str,
+    *, current_admission: bool = True,
 ) -> VerifyRequest:
     root = root.resolve()
-    key = (root, str(request_path), trigger_commit)
+    key = (root, str(request_path), trigger_commit, current_admission)
     reads = _request_reads.get()
     if reads is not None and key in reads:
         return reads[key]
     request = parse_verify_request_structure(root, request_path, trigger_commit)
-    violations = validate_request_candidate(root, request)
+    violations = validate_request_candidate(root, request, current_admission=current_admission)
     parents = _git(root, "show", "-s", "--format=%P", request.trigger_commit).decode().split()
     changed = _git(
         root,
@@ -580,12 +586,16 @@ def parse_verification_report_candidate(
     return _parse_report_bytes(root, final, _read_regular(root, candidate))
 
 
-def request_for_report(root: Path, report: VerificationReport) -> VerifyRequest:
-    return parse_verify_request(root, report.request_path, report.request_commit)
+def request_for_report(
+    root: Path, report: VerificationReport, *, current_admission: bool = True
+) -> VerifyRequest:
+    return parse_verify_request(
+        root, report.request_path, report.request_commit, current_admission=current_admission
+    )
 
 
 def _basic_report_violations(
-    report: VerificationReport, request: VerifyRequest
+    report: VerificationReport, request: VerifyRequest, *, current_admission: bool = True
 ) -> list[str]:
     violations: list[str] = []
     request_match = REQUEST_RE.fullmatch(request.path)
@@ -596,14 +606,23 @@ def _basic_report_violations(
         violations.append("report publisher is not the requested reviewer")
     if report_match.group("recipient") not in {request.author_member, "all"}:
         violations.append("report recipient does not match request author")
-    if not codex_protocol_model.model_is_current_reviewer(report.reviewer_model):
-        violations.append("Reviewer model is not currently admitted")
+    if current_admission:
+        if not codex_protocol_model.reviewer_id_is_eligible(report.reviewer_model):
+            violations.append("Use an eligible exact frontier ID from the running reviewer session")
+        elif report.verdict in ADMITTING_VERDICTS:
+            problem = codex_protocol_model.selection_problem(
+                report.reviewer_model, Path(report.path).name[:10], report.evidence
+            )
+            if problem:
+                violations.append(problem)
+    elif not codex_protocol_model.model_is_historical_reviewer(report.reviewer_model):
+        violations.append("Reviewer model has no review history in policy")
     if not codex_protocol_model.model_family_matches_member(
         report.reviewer_model, report.reviewer_member
     ):
         violations.append("reviewer model family does not match reviewer member")
     profile = codex_protocol_model.review_profile_for(request.risk_class)
-    if profile.requires_different_model and not codex_protocol_model.models_are_current_review_pair(
+    if profile.requires_different_model and not codex_protocol_model.models_are_independent(
         request.author_model, report.reviewer_model
     ):
         violations.append("author and reviewer must use different admitted model families")
@@ -641,9 +660,9 @@ def _load_report_at_introduction(
     ).decode("utf-8", "strict").splitlines()
     if changed != [f"A\t{path}"]:
         raise CompactPairError("Supersedes must name the report introduction commit")
-    report = _parse_report_bytes(root, path, _git(root, "show", f"{commit}:{path}"))
-    request = request_for_report(root, report)
-    basic = _basic_report_violations(report, request)
+    report = _parse_report_bytes(root, path, _git(root, "cat-file", "blob", f"{commit}:{path}"))
+    request = request_for_report(root, report, current_admission=False)
+    basic = _basic_report_violations(report, request, current_admission=False)
     if basic:
         raise CompactPairError("superseded report is invalid: " + "; ".join(basic))
     return report, request
@@ -684,19 +703,19 @@ def _supersedes_violations(
 
 
 def validate_report(
-    root: Path, report: VerificationReport, *, history_head: str = "HEAD"
+    root: Path, report: VerificationReport, *, history_head: str = "HEAD",
+    current_admission: bool = True,
 ) -> list[str]:
     root = root.resolve()
     try:
-        request = request_for_report(root, report)
+        request = request_for_report(root, report, current_admission=current_admission)
         resolved_history = _git(root, "rev-parse", f"{history_head}^{{commit}}").decode().strip()
         if not _is_ancestor(root, request.trigger_commit, resolved_history):
             raise CompactPairError("request commit is not in candidate history")
     except CompactPairError as exc:
         return [f"request binding invalid: {exc}"]
-    return _basic_report_violations(report, request) + _supersedes_violations(
-        root, report, request, resolved_history
-    )
+    basic = _basic_report_violations(report, request, current_admission=current_admission)
+    return basic + _supersedes_violations(root, report, request, resolved_history)
 
 
 def validate_published_report(
@@ -705,10 +724,13 @@ def validate_published_report(
     report_commit: str,
     *,
     history_head: str = "HEAD",
+    current_admission: bool = True,
 ) -> list[str]:
     """Validate the report and require its commit to contain only that report."""
 
-    violations = validate_report(root, report, history_head=history_head)
+    violations = validate_report(
+        root, report, history_head=history_head, current_admission=current_admission
+    )
     try:
         commit = _full_commit(root.resolve(), report_commit, "report introduction")
         parents = _git(root, "show", "-s", "--format=%P", commit).decode().split()

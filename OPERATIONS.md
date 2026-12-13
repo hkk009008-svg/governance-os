@@ -26,17 +26,16 @@ bin/pipeline review land-check --help
 bin/pipeline check admission --base <full-sha> --head <full-sha>
 ```
 
-At the reviewed head the author runs `review publish`: it composes the
-`verify-request` (Outcome from `--outcome-file` or stdin), validates it,
-publishes it through the fixed writer, and commits only that artifact
-directly after the head, refusing at any other HEAD. The non-author reviewer
-checks out the request commit, reproduces the evidence, inspects the diff,
-and runs `review accept` with the verdict, findings, and evidence; it
-publishes and commits the bound `verification-report` directly after the
-request. Use the actual running model. Revisions after review need their own
-pair. `review land-check` confirms the chain admits and can land byte-clean;
-land it as a fast-forward or merge commit, never a squash. `review request`,
-`review validate`, and `mail send` remain the underlying steps.
+For a formal review the author runs `review publish` at the candidate
+head. The independent reviewer checks out that request, inspects the diff,
+reproduces the tests and runs `review accept`. Record the [frontier
+selection](.agents/skills/formal-review/SKILL.md) in the existing Evidence
+section. New versions in eligible families need no registry update.
+Preserve the request and verdict commits. For a correction, bind a fresh
+request to the changed range and explicitly supersede the earlier failure.
+
+Run `review land-check` before landing. Fast-forward or merge the reviewed
+chain. Squashing discards its reviewed commit identities.
 
 `status` and `check` describe mailbox health. `check admission` evaluates an
 explicit range with the code in the current checkout; the PR workflow runs the

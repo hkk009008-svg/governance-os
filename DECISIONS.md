@@ -13,8 +13,8 @@ Only decisions that still shape the executable harness. History is in Git.
   inspection, one final pass. No required roles, modes, packets, or planning
   ceremonies.
 - **D4 Formal review is one pair of artifacts.** One exact-range
-  `verify-request` and one bound `verification-report` from a non-author
-  Codex or Claude member; high-risk controls need a different model family and
+  `verify-request` and one bound `verification-report` from another member.
+  High-risk controls need a different model family and
   abuse-class analysis. The fixed writer accepts no other kind.
 - **D5 Authority-surface admission is executable.** The gate discovers
   authority commits independently of the review files and admits only exact

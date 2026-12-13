@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 import codex_protocol_model as model
+from formal_review_support import CLAUDE_REVIEWER, CODEX_REVIEWER, frontier_line
 
 
 @pytest.mark.parametrize(
@@ -29,12 +30,12 @@ def test_registered_models_normalize_to_provider_family(
 )
 def test_unknown_or_malformed_models_fail_closed(model_id: str) -> None:
     assert model.model_family(model_id) is None
-    assert not model.model_is_current_reviewer(model_id)
+    assert not model.reviewer_id_is_eligible(model_id)
 
 
 def test_review_admission_distinguishes_author_and_reviewer() -> None:
     assert model.model_is_current_author("gemini-3.8-flash-high")
-    assert not model.model_is_current_reviewer("gemini-3.8-flash-high")
+    assert not model.reviewer_id_is_eligible("gemini-3.8-flash-high")
     for retired in (
         "gemini-3.7-flash-high",
         "Gemini 3.7 Flash (High)",
@@ -42,12 +43,14 @@ def test_review_admission_distinguishes_author_and_reviewer() -> None:
         "gemini-3.1-pro-high",
     ):
         assert not model.model_is_current_author(retired)
-    assert model.model_is_current_reviewer("claude-opus-5")
-    assert model.model_is_current_reviewer("gpt-5.6-sol")
+    assert not model.reviewer_id_is_eligible("claude-opus-5")
+    assert not model.reviewer_id_is_eligible("gpt-5.6-sol")
 
 
 def test_high_risk_pair_requires_current_different_families() -> None:
-    assert model.models_are_current_review_pair("gpt-5.6-sol", "claude-opus-5")
+    assert model.models_are_current_review_pair("gpt-5.6-sol", CLAUDE_REVIEWER)
+    assert model.models_are_current_review_pair("claude-opus-5-5", CODEX_REVIEWER)
+    assert not model.models_are_current_review_pair("gpt-5.6-sol", CODEX_REVIEWER)
     assert not model.models_are_current_review_pair("gpt-5.6-sol", "gpt-5.6-terra")
     assert not model.models_are_current_review_pair(
         "gpt-5.6-sol", "gemini-3.8-flash-high"
@@ -71,15 +74,15 @@ def test_configuration_loader_fails_closed(tmp_path: Path) -> None:
         model.load_model_families(bad)
 
 
-def test_unregistered_point_release_may_author_but_never_review() -> None:
-    assert "claude-fable-5-2" not in model.MODEL_ID_REGISTRY
-    assert model.model_family("claude-fable-5-2") == "claude"
-    assert model.model_family_matches_member("claude-fable-5-2", "claude")
-    assert model.model_is_current_author("claude-fable-5-2")
-    assert not model.model_is_current_reviewer("claude-fable-5-2")
-    assert model.models_are_current_review_pair("claude-fable-5-2", "gpt-5.6-sol")
-    assert not model.models_are_current_review_pair("claude-fable-5-2", "claude-opus-5")
-    assert not model.models_are_current_review_pair("gpt-5.6-sol", "claude-fable-5-2")
+def test_unversioned_name_cannot_review() -> None:
+    assert "claude-unlisted-test" not in model.MODEL_ID_REGISTRY
+    assert model.model_family("claude-unlisted-test") == "claude"
+    assert model.model_family_matches_member("claude-unlisted-test", "claude")
+    assert model.model_is_current_author("claude-unlisted-test")
+    assert not model.reviewer_id_is_eligible("claude-unlisted-test")
+    assert model.models_are_current_review_pair("claude-unlisted-test", CODEX_REVIEWER)
+    assert not model.models_are_current_review_pair("claude-unlisted-test", CLAUDE_REVIEWER)
+    assert not model.models_are_current_review_pair(CODEX_REVIEWER, "claude-unlisted-test")
     assert model.model_is_current_author("gemini-9-pro-high")
     assert model.model_is_current_author("codex-openai-gpt-7-nova")
 
@@ -105,3 +108,59 @@ def test_family_prefix_table_fails_closed(tmp_path: Path) -> None:
         bad.write_text(body, encoding="utf-8")
         with pytest.raises(RuntimeError, match="family_prefixes"):
             model.load_family_prefixes(bad)
+
+
+def test_frontier_reviewers_are_exact_and_independent():
+    for member, chosen in (("claude", CLAUDE_REVIEWER), ("codex", CODEX_REVIEWER), ("agy", "gemini-9-pro")):
+        assert model.reviewer_id_is_eligible(chosen)
+        assert model.model_family_matches_member(chosen, member)
+        assert not model.models_are_current_review_pair(chosen, chosen)
+        for suffix in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "thinking"):
+            assert not model.reviewer_id_is_eligible(f"{chosen}-{suffix}")
+        for bad in (chosen.upper(), "codex-" + chosen, chosen + " ",
+                    chosen + "[1m]", chosen + "\u200b", chosen + "-latest"):
+            assert not model.reviewer_id_is_eligible(bad)
+    for stale in ("opus", "gpt-6.2-astra", "gpt-5.6-sol", "claude-fable-5-1", "gpt-unlisted-test",
+                  "claude-opus-4-7", "gpt-5", "gemini-3.8-flash-high"):
+        assert not model.reviewer_id_is_eligible(stale)
+        assert not model.models_are_current_review_pair("gemini-3.8-flash-high", stale)
+
+
+@pytest.mark.parametrize("selected", ["gpt-99.1-future", "claude-future-99-1", "gemini-99-future"])
+def test_new_release_uses_per_review_evidence_without_a_policy_edit(selected):
+    assert selected not in model.MODEL_ID_REGISTRY
+    assert model.reviewer_id_is_eligible(selected)
+    assert model.model_is_historical_reviewer(selected)
+    author = CODEX_REVIEWER if selected.startswith("gemini-") else "gemini-3.8-flash-high"
+    assert model.models_are_current_review_pair(author, selected)
+    day = "2026-12-13"
+    line = frontier_line(selected, day)
+    assert model.selection_problem(selected, day, (line,)) is None
+    foreign = frontier_line(CLAUDE_REVIEWER if selected.startswith("gpt") else CODEX_REVIEWER, day)
+    for evidence in (
+        (), (line, line), (line, line.lower()), (line.replace(day, "2026-12-12"),),
+        (line.replace(selected, "other"),), (line.replace("https://", "https://example.org/"),),
+        (line.replace("high", " "),), (line.rsplit("|", 1)[0] + "| ",),
+        (foreign.replace(foreign.split(" | ")[1], selected),),
+    ):
+        assert model.selection_problem(selected, day, evidence)
+    assert model.selection_problem(selected, "2026-02-30", (line.replace(day, "2026-02-30"),))
+
+
+def test_foreign_family_or_obsolete_pin_is_refused(tmp_path: Path) -> None:
+    original = model.MODEL_FAMILIES_CONFIG.read_text(encoding="utf-8")
+    for bad in ('active_families = ["claude", "gpt"]',
+                'active_families = ["claude", "gpt", "grok"]',
+                'active_families = ["claude", "gpt", "gemini"]\nactive_reviewer_models = ["gpt-5"]'):
+        config = tmp_path / "invalid.toml"
+        config.write_text(original.replace('active_families = ["claude", "gpt", "gemini"]', bad), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="families|unexpected"):
+            model.load_review_admission(config)
+
+
+def test_registered_author_requires_exact_id_but_reviewer_retirement_is_separate():
+    assert model.model_is_current_author("gpt-6.3-astra")
+    assert not model.model_is_current_author("GPT-6.3-ASTRA")
+    assert not model.model_is_current_author("codex-gpt-6.3-astra")
+    assert model.model_is_current_author("gpt-5.6-sol")
+    assert not model.reviewer_id_is_eligible("gpt-5.6-sol")
