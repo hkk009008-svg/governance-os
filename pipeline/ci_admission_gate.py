@@ -74,17 +74,26 @@ import protocol_mailbox  # noqa: E402
 # OPERATIONS) describe the harness rather than instruct it and keep
 # proportionate review instead.
 AUTHORITY_SURFACES: tuple[str, ...] = (
-    ".agents/plugins/",
-    ".agents/skills/",
+    # The whole directory: the apps read plugins and skills from it, and any
+    # other file placed beside them (rules, workflows, hooks) is addressed to
+    # the same apps.
+    ".agents/",
     ".claude/agents/",
+    # Project commands: prompts a member runs by name.
+    ".claude/commands/",
     ".claude/settings.json",
     ".claude/skills/",
     ".codex/agents/",
     ".codex/config.toml",
+    # Lifecycle hooks: commands the app runs on session and tool events.
+    ".codex/hooks.json",
     ".mcp.json",
     ".github/workflows/",
     "config/",
     "AGENTS.md",
+    # And below the root: an app working in a subdirectory also reads the
+    # AGENTS.md files between the root and that directory.
+    ":(glob)**/AGENTS.md",
     "bin/pipeline",
     "CLAUDE.md",
     "coordination/mailbox/kinds.txt",
