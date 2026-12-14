@@ -1,9 +1,11 @@
 """Repository-scoped SQLite primitives for the desktop team transport."""
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -91,13 +93,33 @@ def unread_state(connection: sqlite3.Connection, members=MEMBERS) -> dict[str, d
     return state
 
 
+# Where POSIX Git is looked for, in order, instead of on the caller's PATH:
+# under `git --exec-path=./pipeline pipeline-team` Git puts the checkout's own
+# pipeline/ directory first on PATH, and a `git` found there would answer for
+# the repository. /usr/bin comes first, as it always has; the others are where
+# systems without /usr/bin/git (BSD packages, source builds) install it.
+POSIX_GIT_SEARCH_PATH = ("/usr/bin", "/bin", "/usr/local/bin")
+
+
+@functools.cache
+def _posix_git() -> str:
+    """The system Git, looked up once, as an absolute path to an existing file."""
+    found = shutil.which("git", path=os.pathsep.join(POSIX_GIT_SEARCH_PATH))
+    if found is None or not os.path.isabs(found) or not os.path.isfile(found):
+        raise TeamError(
+            f"no Git executable in {', '.join(POSIX_GIT_SEARCH_PATH)}: install Git "
+            "there (the team transport does not look for it on PATH)"
+        )
+    return found
+
+
 def _repository_identity(repo_root: Path) -> tuple[Path, Path]:
     root = repo_root.resolve()
     environment = {
         key: value for key, value in os.environ.items() if not key.startswith("GIT_")
     }
     command = [
-        team_windows.repository_git() if os.name == "nt" else "/usr/bin/git",
+        team_windows.repository_git() if os.name == "nt" else _posix_git(),
         "--no-replace-objects", "-C", str(root), "rev-parse",
         "--show-toplevel", "--path-format=absolute", "--git-common-dir",
     ]

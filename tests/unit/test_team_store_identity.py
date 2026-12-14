@@ -138,3 +138,67 @@ def test_repository_path_that_is_not_utf8_is_refused(tmp_path: Path, monkeypatch
     monkeypatch.setattr(team_store.subprocess, "run", git_printing_raw_bytes)
     with pytest.raises(team.TeamError, match="not UTF-8"):
         team_store._repository_identity(tmp_path)
+
+
+@pytest.fixture
+def fresh_git_lookup():
+    """Forget the Git a test resolved, before and after it."""
+    team_store._posix_git.cache_clear()
+    yield
+    team_store._posix_git.cache_clear()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows runs the system Git for Windows")
+def test_git_outside_usr_bin_answers_and_is_resolved_once(
+    team_repo: Path, tmp_path: Path, monkeypatch, fresh_git_lookup,
+) -> None:
+    elsewhere = tmp_path / "local-bin"
+    elsewhere.mkdir()
+    make_symlink(elsewhere / "git", Path(shutil.which("git")))
+    monkeypatch.setattr(
+        team_store, "POSIX_GIT_SEARCH_PATH", (str(tmp_path / "no-git-here"), str(elsewhere)),
+    )
+    ran = []
+    real_run = subprocess.run
+
+    def recording_run(command, **kwargs):
+        ran.append(command[0])
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(team_store.subprocess, "run", recording_run)
+    assert team_store._repository_identity(team_repo)[0] == team_repo.resolve()
+    # Resolved once: a later call runs the same absolute path without looking again.
+    monkeypatch.setattr(team_store, "POSIX_GIT_SEARCH_PATH", (str(tmp_path / "no-git-here"),))
+    assert team_store._repository_identity(team_repo)[0] == team_repo.resolve()
+    assert ran == [str(elsewhere / "git")] * 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows runs the system Git for Windows")
+def test_missing_git_is_refused_naming_where_it_was_looked_for(
+    team_repo: Path, tmp_path: Path, monkeypatch, fresh_git_lookup, capsys,
+) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setattr(team_store, "POSIX_GIT_SEARCH_PATH", (str(empty),))
+    with pytest.raises(team.TeamError, match="no Git executable") as refused:
+        team_store._repository_identity(team_repo)
+    assert str(empty) in str(refused.value) and "PATH" in str(refused.value)
+
+    assert team.main(["call", "team_status", "--member", "codex", "--repo-root", str(team_repo)]) == 2
+    assert "no Git executable" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows runs the system Git for Windows")
+def test_a_git_first_on_path_does_not_answer_for_the_repository(
+    team_repo: Path, tmp_path: Path, monkeypatch, fresh_git_lookup,
+) -> None:
+    # Under `git --exec-path=./pipeline pipeline-team`, Git puts the checkout's
+    # own pipeline/ directory first on PATH.
+    planted = tmp_path / "planted"
+    planted.mkdir()
+    marker = tmp_path / "planted-git-ran"
+    (planted / "git").write_text(f"#!/bin/sh\n: > '{marker}'\nexit 1\n", encoding="utf-8")
+    (planted / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{planted}{os.pathsep}{os.environ.get('PATH', '')}")
+    assert team_store._repository_identity(team_repo)[0] == team_repo.resolve()
+    assert not marker.exists()
