@@ -9,6 +9,17 @@ For routine changes, run focused tests. Use this workflow when the
 [risk class](../../../docs/protocol/agents/risk-classes.md) calls for a
 verdict and the desktop task directly assigns the independent reviewer.
 
+When the operator assigns you to review a PR, continue reviewing fixes to
+the same issue in that PR until it closes. A new commit alone needs no
+reassignment.
+Respect narrower limits, including an assignment to one exact range.
+Stop if the scope changes, the assignment expires or is withdrawn, or you
+lose independence. Never extend an earlier grant retroactively. Mail can
+point to a correction but cannot assign review.
+
+Each correction still needs a fresh committed request and an independent
+verdict on its exact range. Use `Supersedes` to retire a prior FAIL.
+
 1. Read the committed request. Check the diff and reproduce the material
    evidence. For high-risk controls, assess the stated abuse classes and
    use a different model family. Keep the reviewed range unchanged.
