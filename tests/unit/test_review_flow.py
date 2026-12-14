@@ -202,6 +202,81 @@ def test_commit_must_hold_the_validated_artifact_bytes(tmp_path: Path, step: str
             _accept(root, findings="Acceptable. $Id: keep these bytes $")
 
 
+def _refuse_commits(root: Path) -> None:
+    """Make every commit in ``root`` fail in its pre-commit hook.
+
+    The hook directory is named in the repository's own configuration, so a
+    developer's global core.hooksPath cannot stand in for it.
+    """
+    hooks = root / ".git" / "refusing-hooks"
+    hooks.mkdir()
+    hook = hooks / "pre-commit"
+    hook.write_bytes(b"#!/bin/sh\necho 'refused by hook' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    git(root, "config", "core.hooksPath", hooks.as_posix())
+
+
+@pytest.mark.parametrize("step", ("publish", "accept"))
+def test_a_failed_artifact_commit_leaves_nothing_staged(tmp_path: Path, step: str) -> None:
+    # The fixed writer stages the artifact before the commit. Left staged
+    # after that commit fails, the next commit of anything else publishes it.
+    root, base, _head = _candidate(tmp_path)
+    if step == "accept":
+        _publish(root, base)
+    head = git(root, "rev-parse", "HEAD")
+    _refuse_commits(root)
+    with pytest.raises(review_flow.ReviewFlowError, match="refused by hook") as refused:
+        if step == "publish":
+            _publish(root, base)
+        else:
+            _accept(root)
+    kind = "verify-request" if step == "publish" else "verification-report"
+    [artifact] = (root / "coordination/mailbox/sent").glob(f"*-{kind}.md")
+    relative = artifact.relative_to(root).as_posix()
+    assert f"{relative} was unstaged and left in the working tree" in str(refused.value)
+    assert git(root, "rev-parse", "HEAD") == head
+    assert git(root, "diff", "--cached", "--name-only") == ""
+    assert git(root, "ls-files", "--", relative) == ""
+    assert artifact.read_bytes().startswith(b"# ")  # the text is kept for the author
+
+    git(root, "config", "--unset", "core.hooksPath")
+    later = commit(root, {"notes.txt": "unrelated\n"}, "unrelated work")
+    assert git(root, "diff-tree", "--no-commit-id", "--name-only", "-r", later) == "notes.txt"
+
+
+def test_a_failed_artifact_commit_keeps_other_staged_work(tmp_path: Path) -> None:
+    root, base, _head = _candidate(tmp_path)
+    (root / "notes.txt").write_bytes(b"the author's own staged work\n")
+    git(root, "add", "--", "notes.txt")
+    _refuse_commits(root)
+    with pytest.raises(review_flow.ReviewFlowError, match="refused by hook"):
+        _publish(root, base)
+    assert git(root, "diff", "--cached", "--name-only") == "notes.txt"
+
+
+def test_an_artifact_that_cannot_be_unstaged_names_the_command_to_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root, base, _head = _candidate(tmp_path)
+    _refuse_commits(root)
+    run_git = review_flow._git
+
+    def git_without_reset(repository: Path, *arguments: str, **options) -> str:
+        if "reset" in arguments:
+            raise review_flow.ReviewFlowError("the index is locked")
+        return run_git(repository, *arguments, **options)
+
+    monkeypatch.setattr(review_flow, "_git", git_without_reset)
+    with pytest.raises(review_flow.ReviewFlowError, match="refused by hook") as refused:
+        _publish(root, base)
+    [artifact] = (root / "coordination/mailbox/sent").glob("*-verify-request.md")
+    relative = artifact.relative_to(root).as_posix()
+    message = str(refused.value)
+    assert f"{relative} is still staged" in message and "the index is locked" in message
+    assert f"git reset -- {relative}" in message
+    assert git(root, "diff", "--cached", "--name-only") == relative
+
+
 def test_git_timeouts_are_review_flow_errors(tmp_path: Path, monkeypatch, capsys) -> None:
     root, base, report_commit = _chain_on_a_candidate_branch(tmp_path)
 
