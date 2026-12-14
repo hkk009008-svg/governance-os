@@ -462,6 +462,32 @@ def test_cli_rejects_request_rewrite_but_accepts_ordinary_work(tmp_path, capsys)
     assert "append-only" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("value", ["--all", "--x", "-n", "--since=yesterday", "no-such-ref"])
+def test_a_revision_that_names_no_commit_is_an_environment_error(tmp_path, capsys, value) -> None:
+    # Without --verify, rev-parse prints an argument it takes for an option
+    # back unchanged and exits 0, so the same value for both ends read as an
+    # empty range, which is admitted.
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    for ends in (
+        [f"--base={value}", f"--head={value}"],
+        [f"--base={value}", "--head", head],
+        ["--base", base, f"--head={value}"],
+    ):
+        assert gate.main(["--root", str(root), *ends]) == 2
+        captured = capsys.readouterr()
+        assert "environment error" in captured.err and repr(value) in captured.err
+        assert "nothing to admit" not in captured.out
+    with pytest.raises(gate.AdmissionError, match="--base .* names no commit"):
+        gate.resolve_range(root, value, head)
+    with pytest.raises(gate.AdmissionError, match="--head .* names no commit"):
+        gate.resolve_range(root, base, value)
+    # Names and abbreviations of real commits still resolve to full IDs.
+    assert gate.resolve_range(root, base[:12], "HEAD") == (base, head)
+    assert gate.main(["--root", str(root), "--base", head, "--head", "HEAD"]) == 0
+
+
 def test_remediation_supersedes_fail_without_erasing_history(tmp_path) -> None:
     root = tmp_path / "repo"
     base = init_repo(root)
