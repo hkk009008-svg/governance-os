@@ -174,9 +174,50 @@ def test_case_variant_spellings_of_authority_surfaces_require_review(tmp_path, p
 
 
 @pytest.mark.parametrize("path", [
-    "pipeline/orient.py", "pipelines/x.py", "Pipeline.md", "docs/Notes.md", "notes/AGENTS.md",
+    "pipeline/orient.py", "pipelines/x.py", "Pipeline.md", "docs/Notes.md",
+    "notes/requirements-dev.txt",  # a root file entry stays at the root
 ])
 def test_case_folding_does_not_widen_surfaces_beyond_their_spelling(tmp_path, path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = _commit_exact(root, {path: "# ordinary\n"}, "ordinary")
+    outcome = gate.evaluate(root, base, head)
+    assert outcome.authority_commits == {}, gate.render(outcome)
+    assert outcome.admitted
+
+
+@pytest.mark.parametrize("path", [
+    # Codex lifecycle hooks: commands the app runs on session and tool events.
+    ".codex/hooks.json", ".Codex/Hooks.JSON",
+    # Everything under .agents/, not only its plugins and skills.
+    ".agents/hooks.json", ".agents/rules/always.md", ".agents/workflows/ship.md",
+    ".Agents/Rules/always.md", ".agents/plugins/pipeline-team/mcp_config.json",
+    ".agents/skills/formal-review/SKILL.md",
+    # AGENTS.md below the root: an app working in that directory reads it too.
+    "notes/AGENTS.md", "tests/unit/AGENTS.md", "docs/agents.md", "Notes/Deep/Agents.MD",
+    # Claude project commands: prompts a member runs by name.
+    ".claude/commands/ship.md", ".claude/commands/review/range.md",
+    ".Claude/Commands/ship.md",
+])
+def test_agent_hook_and_instruction_files_are_authority_surfaces(tmp_path, path) -> None:
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = _commit_exact(root, {path: "# instruction\n"}, "agent instruction")
+    outcome = gate.evaluate(root, base, head)
+    assert outcome.case_collisions == [], gate.render(outcome)
+    assert outcome.uncovered == {head: (path,)}, gate.render(outcome)
+    assert not outcome.admitted
+
+
+@pytest.mark.parametrize("path", [
+    # Near misses of the agent surfaces: another name, or no leading dot.
+    ".codex/hooks.json.bak", ".codex/hooks.jsonl", "codex/hooks.json",
+    ".agentsx/rules/always.md", ".agents-notes.md", "agents/rules/always.md",
+    "notes/AGENTS.md.bak", "notes/MY-AGENTS.md", "notes/AGENTS.mdx", "notes/AGENTS.txt",
+    "docs/agents/guide.md",
+    ".claude/commands.md", ".claude/commandsx/ship.md", "claude/commands/ship.md",
+])
+def test_agent_surfaces_leave_near_miss_paths_alone(tmp_path, path) -> None:
     root = tmp_path / "repo"
     base = init_repo(root)
     head = _commit_exact(root, {path: "# ordinary\n"}, "ordinary")
@@ -419,6 +460,32 @@ def test_cli_rejects_request_rewrite_but_accepts_ordinary_work(tmp_path, capsys)
     head = commit(root, {request: changed}, "rewrite request")
     assert gate.main(["--root", str(root), "--base", request_commit, "--head", head]) == 1
     assert "append-only" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", ["--all", "--x", "-n", "--since=yesterday", "no-such-ref"])
+def test_a_revision_that_names_no_commit_is_an_environment_error(tmp_path, capsys, value) -> None:
+    # Without --verify, rev-parse prints an argument it takes for an option
+    # back unchanged and exits 0, so the same value for both ends read as an
+    # empty range, which is admitted.
+    root = tmp_path / "repo"
+    base = init_repo(root)
+    head = commit(root, {"pipeline/control.py": "enabled = True\n"}, "candidate")
+    for ends in (
+        [f"--base={value}", f"--head={value}"],
+        [f"--base={value}", "--head", head],
+        ["--base", base, f"--head={value}"],
+    ):
+        assert gate.main(["--root", str(root), *ends]) == 2
+        captured = capsys.readouterr()
+        assert "environment error" in captured.err and repr(value) in captured.err
+        assert "nothing to admit" not in captured.out
+    with pytest.raises(gate.AdmissionError, match="--base .* names no commit"):
+        gate.resolve_range(root, value, head)
+    with pytest.raises(gate.AdmissionError, match="--head .* names no commit"):
+        gate.resolve_range(root, base, value)
+    # Names and abbreviations of real commits still resolve to full IDs.
+    assert gate.resolve_range(root, base[:12], "HEAD") == (base, head)
+    assert gate.main(["--root", str(root), "--base", head, "--head", "HEAD"]) == 0
 
 
 def test_remediation_supersedes_fail_without_erasing_history(tmp_path) -> None:

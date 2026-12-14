@@ -74,17 +74,26 @@ import protocol_mailbox  # noqa: E402
 # OPERATIONS) describe the harness rather than instruct it and keep
 # proportionate review instead.
 AUTHORITY_SURFACES: tuple[str, ...] = (
-    ".agents/plugins/",
-    ".agents/skills/",
+    # The whole directory: the apps read plugins and skills from it, and any
+    # other file placed beside them (rules, workflows, hooks) is addressed to
+    # the same apps.
+    ".agents/",
     ".claude/agents/",
+    # Project commands: prompts a member runs by name.
+    ".claude/commands/",
     ".claude/settings.json",
     ".claude/skills/",
     ".codex/agents/",
     ".codex/config.toml",
+    # Lifecycle hooks: commands the app runs on session and tool events.
+    ".codex/hooks.json",
     ".mcp.json",
     ".github/workflows/",
     "config/",
     "AGENTS.md",
+    # And below the root: an app working in a subdirectory also reads the
+    # AGENTS.md files between the root and that directory.
+    ":(glob)**/AGENTS.md",
     "bin/pipeline",
     "CLAUDE.md",
     "coordination/mailbox/kinds.txt",
@@ -289,11 +298,24 @@ def _git(root: Path, *args: str, input_data: str | None = None) -> str:
         raise AdmissionError(f"git {args[0]} output is not UTF-8") from exc
 
 
+def _commit_id(root: Path, option: str, revision: str) -> str:
+    """The ID of the one commit ``revision`` names, or an AdmissionError.
+
+    ``--verify`` is the refusal. Without it, rev-parse prints an argument it
+    takes for an option back unchanged and exits 0, so ``--base=--x
+    --head=--x`` read as an empty range, which is admitted.
+    """
+
+    try:
+        return _git(root, "rev-parse", "--verify", revision + "^{commit}").strip()
+    except AdmissionError as exc:
+        raise AdmissionError(f"{option} {revision!r} names no commit: {exc}") from exc
+
+
 def resolve_range(root: Path, base: str | None, head: str | None) -> tuple[str, str]:
-    resolved_head = _git(root, "rev-parse", (head or "HEAD") + "^{commit}").strip()
+    resolved_head = _commit_id(root, "--head", head or "HEAD")
     if base:
-        resolved_base = _git(root, "rev-parse", base + "^{commit}").strip()
-        return resolved_base, resolved_head
+        return _commit_id(root, "--base", base), resolved_head
     # Model the integration target when it exists. CI supplies immutable
     # base/head SHAs explicitly; repositories without a remote fall back to
     # their local main branch.

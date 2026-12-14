@@ -71,12 +71,38 @@ def _is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
     return result.returncode == 0
 
 
+def _unstage(root: Path, relative: str) -> str:
+    """Take a staged artifact out of the index after its commit failed.
+
+    The fixed writer staged it. Left there, the next commit of anything else
+    would publish it beside unrelated changes, where no request or report may
+    be. Restoring the path's index entry from HEAD leaves the file itself and
+    every other staged change in place. Returns what to tell the caller.
+    """
+
+    try:
+        _git(root, "--literal-pathspecs", "reset", "-q", "HEAD", "--", relative)
+    except (ReviewFlowError, subprocess.TimeoutExpired, OSError) as exc:
+        return (
+            f"{relative} is still staged and could not be unstaged ({exc}): run "
+            f"`git reset -- {relative}` before committing anything else"
+        )
+    return (
+        f"{relative} was unstaged and left in the working tree: delete it "
+        "before publishing again"
+    )
+
+
 def _commit_only(root: Path, relative: str, message: str) -> str:
     # The caller's own Git identity signs the artifact commit, so this one
     # call keeps the ambient configuration; the artifact bytes were already
     # validated and staged by the fixed writer under its hermetic environment.
     staged = _git(root, "rev-parse", "--verify", f":{relative}")
-    _git(root, "commit", "-q", "--only", "-m", message, "--", relative, mode="dashboard")
+    try:
+        _git(root, "commit", "-q", "--only", "-m", message, "--", relative, mode="dashboard")
+    except ReviewFlowError as exc:
+        # A hook, a missing identity, or a signing failure refused the commit.
+        raise ReviewFlowError(f"{exc}; {_unstage(root, relative)}") from exc
     commit = _head(root)
     # `--only` re-reads the worktree file through the caller's clean filters
     # (core.autocrlf, ident, filter=...), which can commit other bytes than
